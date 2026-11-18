@@ -30,8 +30,8 @@ class InitialHoldingForm(QDialog):
         self.shares, self.cost, self.average = QLineEdit(), QLineEdit(), QLineEdit()
         self.average.setPlaceholderText("可留空，按持仓成本 ÷ 持有份额计算")
         if existing is not None:
-            self.platform.setCurrentText(existing["platform"])
             self.platform.setEditable(False)
+            self.platform.setCurrentIndex(self.platform.findText(existing["platform"]))
             self.platform.setEnabled(False)
             self.shares.setText(existing["shares"])
             self.cost.setText(existing["cost"])
