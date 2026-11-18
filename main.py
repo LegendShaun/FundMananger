@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 
-from PySide6.QtCore import QThread, QTimer, Signal
+from PySide6.QtCore import QThread, QTimer, Qt, Signal
 from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QListWidget, QMainWindow, QMessageBox,
                                QStackedWidget, QVBoxLayout, QWidget)
 
@@ -13,7 +13,7 @@ from backup import Backups
 from dashboard import Dashboard
 from data_page import DataPage, SettingsPage
 from fund_page import FundPage
-from market import Eastmoney, JsonSource
+from market import Eastmoney, EastmoneyArchive, JsonSource
 from scheduler import CHINA, today
 from ui_common import attempt
 
@@ -40,6 +40,8 @@ def sources(config):
     active = [Eastmoney()] if config.get("primary", "1") == "1" else []
     if config.get("backup_source"):
         active.append(JsonSource(config["backup_source"]))
+    elif active:
+        active.append(EastmoneyArchive())
     return active
 
 
@@ -112,7 +114,7 @@ class Window(QMainWindow):
             self.statusBar().showMessage("后台更新正在运行", 5000)
             return False
         self.worker = Work(self, task)
-        self.worker.outcome.connect(callback)
+        self.worker.outcome.connect(callback, Qt.ConnectionType.QueuedConnection)
         self.worker.finished.connect(self.work_finished)
         self.worker.start()
         return True

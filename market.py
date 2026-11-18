@@ -80,6 +80,29 @@ class Eastmoney:
             page += 1
 
 
+class EastmoneyArchive(Eastmoney):
+    name = "天天基金净值走势"
+
+    def fetch(self, code, start, end):
+        if not re.fullmatch(r"[0-9]{6}", code):
+            raise ValueError("基金代码无效")
+        content = download(f"https://fund.eastmoney.com/pingzhongdata/{code}.js")
+        match = re.search(r'\bfS_code\s*=\s*"([0-9]{6})"', content)
+        if not match or match[1] != code:
+            raise ValueError("走势基金代码不符")
+        if re.search(r'\bishb\s*=\s*true', content):
+            return Feed(self.name, [])
+        trend = re.search(r"\bData_netWorthTrend\s*=\s*(\[[^;]*\]);", content)
+        if not trend:
+            raise ValueError("未找到单位净值走势")
+        quotes = []
+        for point in json.loads(trend[1], parse_float=str):
+            day = datetime.fromtimestamp(int(point["x"]) // 1000, CHINA).date().isoformat()
+            if start <= day <= end and point["y"] is not None:
+                quotes.append(Quote(code, day, str(point["y"])))
+        return Feed(self.name, quotes)
+
+
 class JsonSource:
     def __init__(self, endpoint):
         self.endpoint = endpoint
@@ -91,8 +114,18 @@ class JsonSource:
         data = json.loads(download(self.endpoint + separator + query), parse_float=str)
         if data["code"] != code:
             raise ValueError("返回基金代码不符")
-        quotes = [Quote(code, row["day"], row.get("nav"), row.get("open"), row.get("published"))
-                  for row in data["quotes"]]
+        quotes = []
+        for row in data["quotes"]:
+            if row.get("code", code) != code:
+                raise ValueError("记录基金代码不符")
+            trading, opened = row.get("trading"), row.get("open")
+            if trading is not None and type(trading) is not bool:
+                raise ValueError("交易日状态必须是布尔值")
+            if trading is False:
+                if opened is True:
+                    raise ValueError("非交易日不能同时开放申购")
+                opened = False
+            quotes.append(Quote(code, row["day"], row.get("nav"), opened, row.get("published")))
         return Feed(self.name, quotes, data.get("name", ""), data.get("kind", ""))
 
 
@@ -236,7 +269,7 @@ class Market:
                 SELECT MIN(day) FROM (
                     SELECT day FROM initial_holdings WHERE fund=?
                     UNION ALL SELECT day FROM transactions WHERE fund=?
-                    UNION ALL SELECT substr(created,1,10) FROM plans WHERE fund=?
+                    UNION ALL SELECT date(created,'+8 hours') FROM plans WHERE fund=?
                     UNION ALL SELECT day FROM market_days WHERE fund=?
                 )
             """, (code, code, code, code)).fetchone()

@@ -98,7 +98,7 @@ class SettingsPage(QWidget):
         self.details.setText(
             f"数据库  {self.app.path}\n\n"
             f"主数据源  {'天天基金' if config.get('primary', '1') == '1' else '关闭'}\n"
-            f"备用 JSON  {config.get('backup_source') or '未配置'}\n"
+            f"备用数据源  {config.get('backup_source') or ('天天基金净值走势' if config.get('primary', '1') == '1' else '未配置')}\n"
             f"启动并定时联网刷新  {'开启' if config.get('auto_refresh', '1') == '1' else '关闭'}\n"
             f"自动备份  {'开启' if config.get('auto_backup', '1') == '1' else '关闭'}\n"
             f"备份目录  {config.get('backup_dir') or Path(self.app.path).parent / 'backups'}\n"
