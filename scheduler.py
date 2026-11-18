@@ -1,0 +1,66 @@
+from datetime import date, datetime, timedelta, timezone
+
+from dca import schedule
+
+CHINA = timezone(timedelta(hours=8))
+
+
+def today():
+    return datetime.now(CHINA).date()
+
+
+def local_day(timestamp):
+    return datetime.fromisoformat(timestamp).astimezone(CHINA).date()
+
+
+class Scheduler:
+    def __init__(self, simulation):
+        self.simulation = simulation
+        self.db = simulation.store.db
+
+    def dates(self, plan, start, end):
+        versions = self.db.execute("SELECT * FROM plan_versions WHERE plan=? ORDER BY version",
+                                   (plan,)).fetchall()
+        events = list(self.db.execute("SELECT * FROM plan_events WHERE plan=? ORDER BY effective,id", (plan,)))
+        if not versions or not events:
+            return
+        versions = iter(versions)
+        events = iter(events)
+        version = next(versions)
+        following_version = next(versions, None)
+        state = next(events)
+        initial_event = state["id"]
+        following_state = next(events, None)
+        current = max(start, local_day(version["effective"]))
+        while current <= end:
+            while following_version and local_day(following_version["effective"]) <= current:
+                version, following_version = following_version, next(versions, None)
+            while following_state and local_day(following_state["effective"]) <= current:
+                state, following_state = following_state, next(events, None)
+            resumed_today = state["id"] != initial_event and local_day(state["effective"]) == current
+            if state["state"] == "running" and not resumed_today:
+                if next(schedule(current, current, version["frequency"],
+                                 version["day"], version["month_end"]), None):
+                    yield current, version["version"]
+            current += timedelta(days=1)
+
+    def run(self, through=None):
+        through = through or today()
+        statuses = {}
+        plans = self.db.execute("""
+            SELECT p.*,f.archived,(SELECT MAX(version) FROM plan_versions WHERE plan=p.id) latest
+            FROM plans p JOIN funds f ON f.code=p.fund
+        """).fetchall()
+        for plan in plans:
+            plan_id = plan["id"]
+            previous = {date.fromisoformat(row["day"]): row["status"] for row in self.db.execute(
+                "SELECT day,status FROM executions WHERE plan=? AND day<=?", (plan_id, through.isoformat()))}
+            if plan["archived"]:
+                continue
+            for day, version in self.dates(plan_id, local_day(plan["created"]), through):
+                if day not in previous:
+                    statuses[(plan_id, day)] = self.simulation.check(plan_id, day.isoformat(), version)
+            for day, status in previous.items():
+                if status in {"pending", "waiting_nav"}:
+                    statuses[(plan_id, day)] = self.simulation.check(plan_id, day.isoformat(), plan["latest"])
+        return statuses
