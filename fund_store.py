@@ -50,11 +50,16 @@ class Store:
                            (code, name.strip(), kind, date.today().isoformat()))
             for platform, day, shares, cost, average in holdings:
                 platform = platform.strip()
+                if not platform:
+                    raise ValueError("请选择或输入销售平台")
                 shares, cost = decimal(shares), decimal(cost)
-                if not platform or shares <= 0 or cost <= 0:
-                    raise ValueError("Platform, positive shares and cost are required")
+                if shares <= 0 or cost <= 0:
+                    raise ValueError("持有份额和持仓成本必须大于零")
                 if average not in ("", None) and abs(decimal(average) - cost / shares) > Decimal("0.0001"):
-                    raise ValueError("Average cost does not match shares and cost")
+                    raise ValueError("平均成本与持有份额、持仓成本不一致")
+                if db.execute("SELECT 1 FROM initial_holdings WHERE fund=? AND platform=?",
+                              (code, platform)).fetchone():
+                    raise ValueError("该平台已有这只基金的初始持仓")
                 db.execute("INSERT OR IGNORE INTO platforms VALUES (?)", (platform,))
                 db.execute("INSERT INTO initial_holdings VALUES (?,?,?,?,?)",
                            (code, platform, date.fromisoformat(day).isoformat(), str(shares), str(cost)))

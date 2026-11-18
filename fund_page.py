@@ -2,12 +2,13 @@ from datetime import timedelta
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QInputDialog, QLabel, QMessageBox,
+from PySide6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QLabel, QMessageBox,
                                QStackedWidget, QTabWidget, QVBoxLayout, QWidget)
 
 from dashboard import Dashboard
 from fund_catalog import CACHE_NAME, fetch_catalog, read_catalog
 from fund_form import FundForm
+from holding_form import InitialHoldingForm
 from scheduler import today
 from ui_common import Work, attempt, button, confirmed, fields, fmt, iso, populate, selected, table
 
@@ -120,24 +121,16 @@ class FundPage(QStackedWidget):
             self.create_with_holdings(dict(form, **entry))
 
     def create_with_holdings(self, form):
-        text, ok = QInputDialog.getMultiLineText(self, "录入多平台初始持仓",
-            "每个平台一行，用半角逗号分隔：平台、日期、份额、成本、平均成本（选填）。\n留空可直接建立档案。")
-        if not ok:
-            return
-
-        def save():
-            holdings = []
-            for line in text.splitlines():
-                if not line.strip():
-                    continue
-                row = [part.strip() for part in line.split(",")]
-                if len(row) == 4:
-                    row.append("")
-                if len(row) != 5:
-                    raise ValueError("每行需要四或五个以逗号分隔的字段")
-                holdings.append(row)
-            self.app.store.save_fund(**form, holdings=holdings)
-        attempt(self, save, self.changed)
+        db = self.app.store.db
+        platforms = [row["name"] for row in db.execute("SELECT name FROM platforms ORDER BY name")]
+        dialog = InitialHoldingForm(
+            self, f'{form["code"]} · {form["name"]}', platforms,
+            lambda holdings: self.app.store.save_fund(**form, holdings=holdings),
+            allow_skip=True,
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.changed()
+        dialog.deleteLater()
 
     def edit(self):
         code = selected(self.list)
@@ -284,11 +277,19 @@ class FundDetail(QWidget):
 
     def initial(self):
         row = self.db.execute("SELECT name, kind FROM funds WHERE code=?", (self.code,)).fetchone()
-        entry = fields(self, "添加平台初始持仓", [("platform", "平台", ""), ("day", "起始日期", iso()),
-                       ("shares", "持有份额", ""), ("cost", "持仓成本", ""), ("average", "平均成本（选填）", "")])
-        if entry:
-            attempt(self, lambda: self.app.store.save_fund(
-                self.code, row["name"], row["kind"], [tuple(entry.values())], edit=True), self.changed)
+        platforms = [item["name"] for item in self.db.execute("""
+            SELECT name FROM platforms
+            WHERE name NOT IN (SELECT platform FROM initial_holdings WHERE fund=?)
+            ORDER BY name
+        """, (self.code,))]
+        dialog = InitialHoldingForm(
+            self, f'{self.code} · {row["name"]}', platforms,
+            lambda holdings: self.app.store.save_fund(
+                self.code, row["name"], row["kind"], holdings, edit=True),
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.changed()
+        dialog.deleteLater()
 
     def plan(self):
         previous = self.db.execute("""

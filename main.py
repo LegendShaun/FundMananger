@@ -13,6 +13,7 @@ from backup import Backups
 from dashboard import Dashboard
 from data_page import DataPage, SettingsPage
 from fund_page import FundPage
+from holding_form import InitialHoldingForm
 from market import Eastmoney, EastmoneyArchive, JsonSource
 from scheduler import CHINA, today
 from ui_common import Work, attempt
@@ -201,7 +202,15 @@ def main(argv=None):
         with TemporaryDirectory() as path:
             app = Application(Path(path) / "smoke.sqlite3")
             try:
-                app.store.save_fund("000001", "窗口自检", holdings=[("测试平台", "2026-01-01", 10, 12, "1.2")])
+                holding = InitialHoldingForm(
+                    None, "000001 · 窗口自检", ["测试平台"],
+                    lambda holdings: app.store.save_fund("000001", "窗口自检", holdings=holdings),
+                )
+                holding.platform.setCurrentIndex(0)
+                holding.shares.setText("10")
+                holding.cost.setText("12")
+                holding.accept()
+                assert app.store.db.execute("SELECT platform FROM initial_holdings").fetchone()[0] == "测试平台"
                 app.market.manual("000001", "2026-01-02", nav="1.5")
                 window = Window(app, autostart=False)
                 window.show()
