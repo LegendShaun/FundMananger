@@ -129,7 +129,7 @@ class FundPage(QStackedWidget):
             allow_skip=True,
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.on_add()
+            self.on_add(form["code"])
         dialog.deleteLater()
 
     def edit(self):

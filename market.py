@@ -260,11 +260,13 @@ class Market:
             self.ledger.audit(db, "nav", f"{code}/{quote.day}", dict(old) if old else None,
                               dict(self.metadata(db, code, quote.day)))
 
-    def update_all(self, sources, end=None):
+    def update_all(self, sources, end=None, *, codes=None):
         end = end or today()
         cutoff = (end - timedelta(days=30)).isoformat()
         errors = []
         for (code,) in self.store.db.execute("SELECT code FROM funds ORDER BY position").fetchall():
+            if codes is not None and code not in codes:
+                continue
             starts = self.store.db.execute("""
                 SELECT MIN(day) FROM (
                     SELECT day FROM initial_holdings WHERE fund=?

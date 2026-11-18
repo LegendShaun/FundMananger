@@ -50,7 +50,7 @@ class Window(QMainWindow):
     def __init__(self, app, autostart=True):
         super().__init__()
         self.app, self.worker = app, None
-        self.refresh_after_add = False
+        self.new_funds_to_refresh = set()
         self.setWindowTitle("个人基金定投管理系统")
         self.resize(1230, 780)
         self.setMinimumSize(940, 620)
@@ -97,18 +97,16 @@ class Window(QMainWindow):
     def changed(self):
         attempt(self, lambda: self.app.scheduler.run(), self.refresh)
 
-    def fund_added(self):
+    def fund_added(self, code):
         self.changed()
+        self.new_funds_to_refresh.add(code)
         self.refresh_new_quotes()
 
     def refresh_new_quotes(self):
-        self.refresh_after_add = False
-        if self.app.settings().get("auto_refresh", "1") != "1":
-            return
-        if self.busy():
-            self.refresh_after_add = True
-        else:
-            self.poll()
+        if not self.busy() and self.new_funds_to_refresh:
+            codes = tuple(sorted(self.new_funds_to_refresh))
+            self.new_funds_to_refresh.clear()
+            self.poll(codes=codes)
 
     def start_work(self, task, callback):
         if self.busy():
@@ -123,7 +121,7 @@ class Window(QMainWindow):
     def work_finished(self):
         worker, self.worker = self.worker, None
         worker.deleteLater()
-        if self.refresh_after_add:
+        if self.new_funds_to_refresh:
             QTimer.singleShot(0, self.refresh_new_quotes)
 
     def lookup(self, code, accept):
@@ -154,13 +152,13 @@ class Window(QMainWindow):
         if self.start_work(task, done):
             self.statusBar().showMessage("正在查询基金档案…", 5000)
 
-    def poll(self, forced=False):
+    def poll(self, forced=False, *, codes=None):
         if self.busy():
             self.statusBar().showMessage("后台更新正在运行", 5000)
             return
         path = self.app.path
         config = self.app.settings()
-        remote = forced or config.get("auto_refresh", "1") == "1"
+        remote = forced or codes is not None or config.get("auto_refresh", "1") == "1"
 
         def task():
             app = Application(path)
@@ -168,10 +166,10 @@ class Window(QMainWindow):
                 errors = []
                 active = sources(config)
                 if remote and active:
-                    errors.extend(app.market.update_all(active))
+                    errors.extend(app.market.update_all(active, codes=codes))
                     app.set_settings({"last_refresh": datetime.now(CHINA).isoformat(timespec="minutes"),
                                       "refresh_error": "\n".join(errors[:12])})
-                elif forced:
+                elif forced or codes is not None:
                     errors.append("请在设置中启用数据源")
                 end = today()
                 app.scheduler.run(end)
