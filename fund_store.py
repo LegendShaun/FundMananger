@@ -1,6 +1,6 @@
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 import sqlite3
 
 
@@ -9,6 +9,23 @@ def decimal(value, minimum=0):
     if not result.is_finite() or result < minimum:
         raise ValueError("Invalid numeric value")
     return result
+
+
+def initial_values(holding):
+    platform, day, shares, cost, average = holding
+    platform = platform.strip()
+    if not platform:
+        raise ValueError("请选择或输入销售平台")
+    try:
+        shares, cost = decimal(shares), decimal(cost)
+        average = decimal(average) if average not in ("", None) else None
+    except (ValueError, DecimalException) as error:
+        raise ValueError("请填写有效的持有份额、持仓成本和平均成本") from error
+    if shares <= 0 or cost <= 0:
+        raise ValueError("持有份额和持仓成本必须大于零")
+    if average is not None and abs(average - cost / shares) > Decimal("0.0001"):
+        raise ValueError("平均成本与持有份额、持仓成本不一致")
+    return platform, date.fromisoformat(day).isoformat(), str(shares), str(cost)
 
 
 class Store:
@@ -48,21 +65,14 @@ class Store:
                 db.execute("""INSERT INTO funds(code,name,kind,added,position)
                               SELECT ?,?,?,?,COALESCE(MAX(position),0)+1 FROM funds""",
                            (code, name.strip(), kind, date.today().isoformat()))
-            for platform, day, shares, cost, average in holdings:
-                platform = platform.strip()
-                if not platform:
-                    raise ValueError("请选择或输入销售平台")
-                shares, cost = decimal(shares), decimal(cost)
-                if shares <= 0 or cost <= 0:
-                    raise ValueError("持有份额和持仓成本必须大于零")
-                if average not in ("", None) and abs(decimal(average) - cost / shares) > Decimal("0.0001"):
-                    raise ValueError("平均成本与持有份额、持仓成本不一致")
+            for holding in holdings:
+                platform, day, shares, cost = initial_values(holding)
                 if db.execute("SELECT 1 FROM initial_holdings WHERE fund=? AND platform=?",
                               (code, platform)).fetchone():
                     raise ValueError("该平台已有这只基金的初始持仓")
                 db.execute("INSERT OR IGNORE INTO platforms VALUES (?)", (platform,))
                 db.execute("INSERT INTO initial_holdings VALUES (?,?,?,?,?)",
-                           (code, platform, date.fromisoformat(day).isoformat(), str(shares), str(cost)))
+                           (code, platform, day, shares, cost))
 
     def funds(self, archived=False):
         return self.db.execute("SELECT * FROM funds WHERE archived=? ORDER BY position, code",

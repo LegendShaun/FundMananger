@@ -37,6 +37,21 @@ class LedgerTests(unittest.TestCase):
             ledger.record("000001", "A", "sell", "2026-02-12", nav=2, shares=8)
         self.assertEqual(self.store.db.execute("SELECT count(*) FROM transactions").fetchone()[0], 4)
 
+    def test_initial_edit_is_audited_and_invalid_sales_roll_back(self):
+        self.ledger.record("000001", "A", "sell", "2026-01-02", nav=2, shares=5, fee=0)
+        self.ledger.correct_initial("000001", "New name", "Mixed",
+                                    ("A", "2025-12-31", "12", "18", "1.5"))
+        account = self.ledger.replay(fund="000001", platform="A")[0][("000001", "A")]
+        self.assertEqual((account.shares, account.cost), (7, Decimal("10.5")))
+        with self.assertRaises(ValueError):
+            self.ledger.correct_initial("000001", "Discard", "",
+                                        ("A", "2026-01-01", "4", "6", ""))
+        self.assertEqual(self.store.funds()[0]["name"], "New name")
+        row = self.store.db.execute("SELECT shares FROM initial_holdings WHERE platform='A'").fetchone()
+        self.assertEqual(row["shares"], "12")
+        audit = self.store.db.execute("SELECT subject,target FROM corrections").fetchall()
+        self.assertEqual([tuple(row) for row in audit], [("initial_holding", "000001/A")])
+
     def test_simulation_is_replayed_and_corrections_are_audited(self):
         plan = self.plans.save("000001", platform="A", amount=100)
         day = "2026-11-18"

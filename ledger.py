@@ -3,7 +3,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 import json
 
-from fund_store import decimal
+from fund_store import decimal, initial_values
 
 ZERO = Decimal(0)
 
@@ -79,6 +79,26 @@ class Ledger:
         db.execute("INSERT INTO corrections(subject,target,changed,previous,replacement) VALUES (?,?,?,?,?)",
                    (subject, target, datetime.now(timezone.utc).isoformat(),
                     json.dumps(before, ensure_ascii=False), json.dumps(after, ensure_ascii=False)))
+
+    def correct_initial(self, fund, name, kind, holding):
+        platform, day, shares, cost = initial_values(holding)
+        name = name.strip()
+        if not name:
+            raise ValueError("请填写基金名称")
+        with self.store.write() as db:
+            before = db.execute("""
+                SELECT * FROM initial_holdings WHERE fund=? AND platform=?
+            """, (fund, platform)).fetchone()
+            if before is None:
+                raise ValueError("该平台没有可编辑的初始持仓")
+            db.execute("UPDATE funds SET name=?,kind=? WHERE code=?", (name, kind, fund))
+            after = dict(before, day=day, shares=shares, cost=cost)
+            if dict(before) != after:
+                db.execute("""
+                    UPDATE initial_holdings SET day=?,shares=?,cost=? WHERE fund=? AND platform=?
+                """, (day, shares, cost, fund, platform))
+                self.replay(fund=fund, platform=platform)
+                self.audit(db, "initial_holding", f"{fund}/{platform}", dict(before), after)
 
     def redemption_rules(self, fund, tiers, basis="request"):
         levels = [(int(days), decimal(rate)) for days, rate in tiers]

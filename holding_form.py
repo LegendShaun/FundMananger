@@ -6,9 +6,9 @@ from ui_common import attempt, iso
 
 
 class InitialHoldingForm(QDialog):
-    def __init__(self, parent, fund_label, platforms, save, *, allow_skip=False):
+    def __init__(self, parent, fund_label, platforms, save, *, allow_skip=False, existing=None):
         super().__init__(parent)
-        self.setWindowTitle("录入初始持仓")
+        self.setWindowTitle("编辑初始持仓" if existing is not None else "录入初始持仓")
         self.setMinimumWidth(460)
         self.save = save
         layout = QVBoxLayout(self)
@@ -23,11 +23,18 @@ class InitialHoldingForm(QDialog):
         self.platform.addItems(platforms)
         self.platform.setCurrentIndex(-1)
         self.platform.lineEdit().setPlaceholderText("选择已有平台，或输入新平台名称")
-        self.day = QDateEdit(QDate.fromString(iso(), "yyyy-MM-dd"))
+        day = existing["day"] if existing is not None else iso()
+        self.day = QDateEdit(QDate.fromString(day, "yyyy-MM-dd"))
         self.day.setCalendarPopup(True)
         self.day.setDisplayFormat("yyyy-MM-dd")
         self.shares, self.cost, self.average = QLineEdit(), QLineEdit(), QLineEdit()
         self.average.setPlaceholderText("可留空，按持仓成本 ÷ 持有份额计算")
+        if existing is not None:
+            self.platform.setCurrentText(existing["platform"])
+            self.platform.setEditable(False)
+            self.platform.setEnabled(False)
+            self.shares.setText(existing["shares"])
+            self.cost.setText(existing["cost"])
 
         form = QFormLayout()
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
@@ -50,7 +57,7 @@ class InitialHoldingForm(QDialog):
             skip = controls.addButton("仅保存基金档案", QDialogButtonBox.ButtonRole.ActionRole)
             skip.clicked.connect(self.save_without_holding)
         layout.addWidget(controls)
-        self.platform.setFocus()
+        (self.shares if existing is not None else self.platform).setFocus()
 
     def accept(self):
         holding = (

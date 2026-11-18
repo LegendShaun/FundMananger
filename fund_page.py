@@ -136,10 +136,31 @@ class FundPage(QStackedWidget):
         code = selected(self.list)
         if not code:
             return
-        row = self.app.store.db.execute("SELECT * FROM funds WHERE code=?", (code,)).fetchone()
-        entry = fields(self, f"编辑基金 {code}", [("name", "基金名称", row["name"]), ("kind", "基金类型", row["kind"])])
-        if entry:
+        db = self.app.store.db
+        row = db.execute("SELECT * FROM funds WHERE code=?", (code,)).fetchone()
+        holdings = {item["platform"]: item for item in db.execute("""
+            SELECT * FROM initial_holdings WHERE fund=? ORDER BY platform
+        """, (code,))}
+        details = [("name", "基金名称", row["name"]), ("kind", "基金类型", row["kind"])]
+        if holdings:
+            choices = {"只编辑基本信息": None}
+            choices.update({f"编辑 {platform} 的初始持仓": platform for platform in holdings})
+            details.append(("platform", "初始持仓", choices))
+        entry = fields(self, f"编辑基金 {code}", details)
+        if not entry:
+            return
+        platform = entry.pop("platform", None)
+        if platform is None:
             attempt(self, lambda: self.app.store.save_fund(code, **entry, edit=True), self.changed)
+            return
+        dialog = InitialHoldingForm(
+            self, f'{code} · {entry["name"]}', [platform],
+            lambda rows: self.app.ledger.correct_initial(code, **entry, holding=rows[0]),
+            existing=holdings[platform],
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.changed()
+        dialog.deleteLater()
 
     def open_detail(self):
         code = selected(self.list)
