@@ -70,6 +70,9 @@ class Ledger:
                 changed TEXT NOT NULL, previous TEXT NOT NULL, replacement TEXT NOT NULL
             );
         """)
+        with store.write() as db:
+            if not any(row[1] == "declared" for row in db.execute("PRAGMA table_info(transactions)")):
+                db.execute("ALTER TABLE transactions ADD COLUMN declared TEXT")
 
     @staticmethod
     def audit(db, subject, target, before, after):
@@ -89,7 +92,7 @@ class Ledger:
                               (fund, basis, json.dumps([(days, str(rate)) for days, rate in levels]))).lastrowid
 
     def record(self, fund, platform, kind, day, *, confirmed=None, amount=None, nav=None,
-               shares=None, fee=None, record_day=None, ex_day=None):
+               shares=None, fee=None, record_day=None, ex_day=None, declared=None):
         day, confirmed = day_string(day), day_string(confirmed or day)
         platform = platform.strip()
         if not platform or confirmed < day or kind not in {"buy", "sell", "cash", "reinvest"}:
@@ -111,6 +114,9 @@ class Ledger:
             record_day, ex_day = day_string(record_day or day), day_string(ex_day or day)
             if not record_day <= ex_day <= confirmed:
                 raise ValueError("请检查权益登记日、除息日和确认日")
+            declared = decimal(declared) if declared not in (None, "") else amount
+            if declared < amount:
+                raise ValueError("实际到账或再投资金额不能超过该笔分红金额")
         if kind == "reinvest":
             shares = shares or amount / nav
         values = tuple(str(value) if value is not None else None for value in (amount, nav, shares, fee))
@@ -122,10 +128,10 @@ class Ledger:
                 raise ValueError("请配置赎回费率，或填写实际赎回费（含 0）")
             transaction = db.execute("""
                 INSERT INTO transactions(fund,platform,kind,day,confirmed,amount,nav,shares,fee,
-                                         record_day,ex_day,schedule)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                                         record_day,ex_day,schedule,declared)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, (fund, platform, kind, day, confirmed, *values, record_day, ex_day,
-                  rule["id"] if rule else None)).lastrowid
+                  rule["id"] if rule else None, str(declared) if declared is not None else None)).lastrowid
             self.replay(fund=fund, platform=platform)
             return transaction
 

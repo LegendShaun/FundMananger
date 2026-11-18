@@ -36,8 +36,8 @@ class Plans:
                 effective TEXT NOT NULL, state TEXT NOT NULL
             );
         """)
-        columns = {row[1] for row in store.db.execute("PRAGMA table_info(plan_versions)")}
         with store.write() as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(plan_versions)")}
             if "fixed_fee" not in columns:
                 db.execute("ALTER TABLE plan_versions ADD COLUMN fixed_fee TEXT")
 

@@ -22,7 +22,8 @@ class LedgerTests(unittest.TestCase):
         ledger.redemption_rules("000001", [(0, 2), (7, 1), (30, 0)])
         ledger.record("000001", "A", "buy", "2026-02-08", amount=20, nav=2)
         sale = ledger.record("000001", "A", "sell", "2026-02-10", nav=2, shares=15)
-        ledger.record("000001", "A", "cash", "2026-02-11", amount=3)
+        cash = ledger.record("000001", "A", "cash", "2026-02-11", amount=3, declared=4)
+        self.assertEqual(self.store.db.execute("SELECT declared FROM transactions WHERE id=?", (cash,)).fetchone()[0], "4")
         ledger.record("000001", "A", "reinvest", "2026-02-11", amount=4, nav=2)
         accounts, sales = ledger.replay()
         first, second = sales[sale]

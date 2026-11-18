@@ -155,6 +155,9 @@ class FundDetail(QWidget):
         self.tab("交易与分红", self.transactions, *[button(KINDS[kind], lambda _, k=kind: self.trade(k))
                                              for kind in ("buy", "sell", "cash", "reinvest")],
                  button("设置赎回费率", self.redemption), button("查看赎回明细", self.sale_details))
+        self.dividends = table(["流水", "平台", "方式", "权益登记日", "除息日", "确认日",
+                                "分红金额", "到账／再投资", "净值", "新增份额"])
+        self.tab("分红明细", self.dividends)
         self.quotes = table(["日期", "单位净值", "申购状态", "净值来源", "状态来源", "公布时间", "最后更新", "状态"])
         self.tab("历史净值", self.quotes, button("手动录入／修正", self.quote))
 
@@ -214,6 +217,12 @@ class FundDetail(QWidget):
                                           if row["kind"] == "sell" and row["ordinal"] in self.sales else row["fee"]))
                                      for row in reversed(events)],
                  [row["ordinal"] if row["kind"] == "sell" else None for row in reversed(events)])
+        dividends = self.db.execute("""
+            SELECT * FROM transactions WHERE fund=? AND kind IN ('cash','reinvest') ORDER BY confirmed DESC,id DESC
+        """, (self.code,)).fetchall()
+        populate(self.dividends, [(row["id"], row["platform"], KINDS[row["kind"]], row["record_day"],
+                                 row["ex_day"], row["confirmed"], fmt(row["declared"] or row["amount"]),
+                                 fmt(row["amount"]), fmt(row["nav"], 4), fmt(row["shares"], 4)) for row in dividends])
         quotes = self.db.execute("""
             SELECT days.day, m.nav,m.subscription_open,s.nav_source,s.status_source,s.published,s.updated,c.detail
             FROM (SELECT day FROM market_days WHERE fund=? UNION SELECT day FROM quote_conflicts WHERE fund=?) days
@@ -282,7 +291,8 @@ class FundDetail(QWidget):
         specs = [("platform", "平台", ""), ("day", "申请／分红日期", iso()),
                  ("confirmed", "确认日期", iso())]
         if kind in ("cash", "reinvest"):
-            specs += [("record_day", "权益登记日", iso()), ("ex_day", "除息日", iso())]
+            specs += [("record_day", "权益登记日", iso()), ("ex_day", "除息日", iso()),
+                      ("declared", "本笔分红金额（选填）", "")]
         if kind != "sell":
             specs.append(("amount", "到账／再投资金额" if kind in ("cash", "reinvest") else "投入金额（含费）", ""))
         if kind != "cash":
