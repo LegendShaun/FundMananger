@@ -1,0 +1,134 @@
+from pathlib import Path
+
+from PySide6.QtWidgets import QFileDialog, QLabel, QTabWidget, QVBoxLayout, QWidget
+
+from backup import Backups
+from fund_page import toolbar
+from ui_common import attempt, button, confirmed, fields, iso, populate, table
+
+
+class DataPage(QWidget):
+    def __init__(self, app, on_change, refresh_market, busy):
+        super().__init__()
+        self.app, self.on_change, self.busy = app, on_change, busy
+        self.backups = Backups(app)
+        layout = QVBoxLayout(self)
+        layout.addLayout(toolbar(button("联网刷新净值与申购状态", refresh_market),
+                                 button("重新生成历史快照", self.snapshots)))
+        layout.addLayout(toolbar(
+            button("导出 Excel", lambda: self.transfer("xlsx", False)),
+            button("从 Excel 恢复", lambda: self.transfer("xlsx", True)),
+            button("备份 SQLite", lambda: self.transfer("sqlite3", False)),
+            button("从 SQLite 恢复", lambda: self.transfer("sqlite3", True)),
+        ))
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        tabs = QTabWidget()
+        self.corrections = table(["时间", "类型", "记录", "修正前", "修正后"])
+        self.conflicts = table(["基金", "日期", "检测时间", "来源详情"])
+        tabs.addTab(self.corrections, "修正记录")
+        tabs.addTab(self.conflicts, "数据冲突")
+        layout.addWidget(tabs)
+
+    def refresh(self):
+        settings = self.app.settings()
+        last = settings.get("last_refresh", "尚未刷新")
+        error = settings.get("refresh_error", "")
+        self.status.setText("最近联网刷新 " + last + ("\n" + error if error else ""))
+        db = self.app.store.db
+        populate(self.corrections, db.execute("""
+            SELECT changed,subject,target,previous,replacement FROM corrections ORDER BY id DESC
+        """).fetchall())
+        populate(self.conflicts, db.execute("""
+            SELECT fund,day,detected,detail FROM quote_conflicts ORDER BY day DESC,fund
+        """).fetchall())
+
+    def transfer(self, suffix, restore):
+        file_filter = ("Excel 工作簿 (*.xlsx)" if suffix == "xlsx" else "SQLite 数据库 (*.sqlite3)")
+        if restore:
+            if self.busy():
+                self.status.setText("后台更新正在运行，请在刷新完成后恢复。")
+                return
+            name, _ = QFileDialog.getOpenFileName(self, "选择备份", "", file_filter)
+            if not name or not confirmed(self, "恢复备份", "将用备份替换当前数据库，并先保留一份恢复前的副本。继续？"):
+                return
+
+            def run():
+                from datetime import datetime
+                path = Path(self.app.path).parent / "backups"
+                self.backups.backup_sqlite(path / datetime.now().strftime("before-restore-%Y%m%d-%H%M%S-%f.sqlite3"))
+                action = self.backups.restore_xlsx if suffix == "xlsx" else self.backups.restore_sqlite
+                action(name)
+            attempt(self, run, self.on_change)
+        else:
+            name, _ = QFileDialog.getSaveFileName(self, "保存备份", f"基金管理-{iso()}.{suffix}", file_filter)
+            if not name:
+                return
+            if not name.lower().endswith("." + suffix):
+                name += "." + suffix
+            action = self.backups.export_xlsx if suffix == "xlsx" else self.backups.backup_sqlite
+            attempt(self, lambda: action(name), lambda: self.status.setText(f"备份已保存至 {name}"))
+
+    def snapshots(self):
+        def run():
+            end = iso()
+            history = self.app.history
+            history.rebuild(end)
+            for code, in self.app.store.db.execute("SELECT code FROM funds").fetchall():
+                history.rebuild(end, fund=code)
+            for platform, in self.app.store.db.execute("SELECT name FROM platforms").fetchall():
+                history.rebuild(end, platform=platform)
+        attempt(self, run, lambda: self.status.setText("已重新生成全局、按基金和按平台的每日快照。"))
+
+
+class SettingsPage(QWidget):
+    def __init__(self, app, on_change):
+        super().__init__()
+        self.app, self.on_change = app, on_change
+        layout = QVBoxLayout(self)
+        self.details = QLabel()
+        self.details.setWordWrap(True)
+        layout.addWidget(self.details)
+        layout.addLayout(toolbar(button("编辑数据源、刷新和备份设置", self.edit)))
+        layout.addStretch()
+
+    def refresh(self):
+        config = self.app.settings()
+        self.details.setText(
+            f"数据库  {self.app.path}\n\n"
+            f"主数据源  {'天天基金' if config.get('primary', '1') == '1' else '关闭'}\n"
+            f"备用 JSON  {config.get('backup_source') or '未配置'}\n"
+            f"启动并定时联网刷新  {'开启' if config.get('auto_refresh', '1') == '1' else '关闭'}\n"
+            f"自动备份  {'开启' if config.get('auto_backup', '1') == '1' else '关闭'}\n"
+            f"备份目录  {config.get('backup_dir') or Path(self.app.path).parent / 'backups'}\n"
+            f"历史备份保留数  {config.get('retain', '14')}"
+        )
+
+    def edit(self):
+        config = self.app.settings()
+
+        def toggle(key):
+            choices = {"开启": "1", "关闭": "0"}
+            return dict(reversed(list(choices.items()))) if config.get(key, "1") == "0" else choices
+
+        entry = fields(self, "系统设置", [
+            ("primary", "启用天天基金历史净值", toggle("primary")),
+            ("backup_source", "备用 JSON 地址（可留空）", config.get("backup_source", "")),
+            ("auto_refresh", "启动及每 30 分钟刷新", toggle("auto_refresh")),
+            ("auto_backup", "每日自动备份", toggle("auto_backup")),
+            ("backup_dir", "备份目录（留空为默认）", config.get("backup_dir", "")),
+            ("retain", "保留备份数量", config.get("retain", "14")),
+        ])
+        if entry:
+            def save():
+                from urllib.parse import urlsplit
+                retain = int(entry["retain"])
+                endpoint = urlsplit(entry["backup_source"])
+                if not 1 <= retain <= 365:
+                    raise ValueError("保留数量应为 1 至 365")
+                if entry["backup_source"] and (endpoint.scheme not in {"http", "https"} or not endpoint.hostname):
+                    raise ValueError("请输入完整的 HTTP 或 HTTPS 数据源地址")
+                entry["retain"] = str(retain)
+                self.app.set_settings(entry)
+            attempt(self, save, self.on_change)

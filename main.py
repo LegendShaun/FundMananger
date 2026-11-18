@@ -1,0 +1,239 @@
+import argparse
+from datetime import datetime
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+
+from PySide6.QtCore import QThread, QTimer, Signal
+from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QListWidget, QMainWindow, QMessageBox,
+                               QStackedWidget, QVBoxLayout, QWidget)
+
+from application import Application, default_db
+from backup import Backups
+from dashboard import Dashboard
+from data_page import DataPage, SettingsPage
+from fund_page import FundPage
+from market import Eastmoney, JsonSource
+from scheduler import CHINA, today
+from ui_common import attempt
+
+STYLE = """
+QWidget { background: #101820; color: #e8eff5; font-family: "Microsoft YaHei UI"; font-size: 13px; }
+QListWidget { border: 0; padding: 12px 6px; background: #18232d; }
+QListWidget::item { padding: 13px 10px; border-radius: 5px; }
+QListWidget::item:selected { color: #81ead2; background: #24413f; }
+QLabel#heading { font-size: 21px; font-weight: bold; }
+QLabel#metric { color: #81ead2; font-size: 21px; font-weight: bold; padding-bottom: 8px; }
+QPushButton, QComboBox, QLineEdit, QDateEdit { padding: 7px; border: 1px solid #34495c;
+    border-radius: 5px; background: #21303d; }
+QPushButton:hover { background: #32495b; }
+QTableWidget, QPlainTextEdit { background: #18232d; alternate-background-color: #1c2934;
+    border: 1px solid #34495c; gridline-color: #2d4050; selection-background-color: #315a57; }
+QHeaderView::section { background: #263b49; padding: 6px; border: 0; }
+QTabBar::tab { padding: 8px 10px; background: #21303d; }
+QTabBar::tab:selected { color: #81ead2; background: #2b414e; }
+QToolTip { background: #223b4c; color: #ffffff; }
+"""
+
+
+def sources(config):
+    active = [Eastmoney()] if config.get("primary", "1") == "1" else []
+    if config.get("backup_source"):
+        active.append(JsonSource(config["backup_source"]))
+    return active
+
+
+class Work(QThread):
+    outcome = Signal(object, str)
+
+    def __init__(self, parent, task):
+        super().__init__(parent)
+        self.task = task
+
+    def run(self):
+        try:
+            self.outcome.emit(self.task(), "")
+        except Exception as error:
+            self.outcome.emit(None, str(error))
+
+
+class Window(QMainWindow):
+    def __init__(self, app, autostart=True):
+        super().__init__()
+        self.app, self.worker = app, None
+        self.setWindowTitle("个人基金定投管理系统")
+        self.resize(1230, 780)
+        self.setMinimumSize(940, 620)
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QHBoxLayout(root)
+        layout.setContentsMargins(14, 14, 14, 14)
+        side = QVBoxLayout()
+        name = QLabel("基金管理")
+        name.setObjectName("heading")
+        side.addWidget(name)
+        self.nav = QListWidget()
+        self.nav.setFixedWidth(148)
+        self.nav.addItems(["首页", "基金管理", "数据管理", "系统设置"])
+        side.addWidget(self.nav)
+        layout.addLayout(side)
+        self.stack = QStackedWidget()
+        layout.addWidget(self.stack, 1)
+        self.dashboard = Dashboard(app)
+        self.funds = FundPage(app, self.lookup, self.changed)
+        self.data = DataPage(app, self.changed, lambda: self.poll(forced=True), self.busy)
+        self.settings = SettingsPage(app, self.changed)
+        for page in (self.dashboard, self.funds, self.data, self.settings):
+            self.stack.addWidget(page)
+        self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
+        self.nav.setCurrentRow(0)
+        self.refresh()
+        self.timer = QTimer(self)
+        self.timer.setInterval(30 * 60 * 1000)
+        self.timer.timeout.connect(self.poll)
+        if autostart:
+            self.timer.start()
+            QTimer.singleShot(0, self.poll)
+
+    def busy(self):
+        return self.worker is not None
+
+    def refresh(self):
+        self.dashboard.refresh()
+        self.funds.refresh()
+        self.data.refresh()
+        self.settings.refresh()
+
+    def changed(self):
+        attempt(self, lambda: self.app.scheduler.run(), self.refresh)
+
+    def start_work(self, task, callback):
+        if self.busy():
+            self.statusBar().showMessage("后台更新正在运行", 5000)
+            return False
+        self.worker = Work(self, task)
+        self.worker.outcome.connect(callback)
+        self.worker.finished.connect(self.work_finished)
+        self.worker.start()
+        return True
+
+    def work_finished(self):
+        worker, self.worker = self.worker, None
+        worker.deleteLater()
+
+    def lookup(self, code, accept):
+        config = self.app.settings()
+
+        def task():
+            failures = []
+            for source in sources(config):
+                try:
+                    if isinstance(source, Eastmoney):
+                        name, kind = source.profile(code)
+                    else:
+                        current = today().isoformat()
+                        feed = source.fetch(code, current, current)
+                        name, kind = feed.name_of_fund, feed.kind
+                    if name:
+                        return name, kind
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    failures.append(str(error))
+            raise ValueError("；".join(failures) or "未查到基金名称")
+
+        def done(result, error):
+            if error:
+                QMessageBox.information(self, "基金档案查询", error + "。可手动填写名称。")
+            name, kind = result or ("", "")
+            accept(name, kind)
+
+        if self.start_work(task, done):
+            self.statusBar().showMessage("正在查询基金档案…", 5000)
+
+    def poll(self, forced=False):
+        if self.busy():
+            self.statusBar().showMessage("后台更新正在运行", 5000)
+            return
+        path = self.app.path
+        config = self.app.settings()
+        remote = forced or config.get("auto_refresh", "1") == "1"
+
+        def task():
+            app = Application(path)
+            try:
+                errors = []
+                active = sources(config)
+                if remote and active:
+                    errors.extend(app.market.update_all(active))
+                    app.set_settings({"last_refresh": datetime.now(CHINA).isoformat(timespec="minutes"),
+                                      "refresh_error": "\n".join(errors[:12])})
+                elif forced:
+                    errors.append("请在设置中启用数据源")
+                end = today()
+                app.scheduler.run(end)
+                app.history.rebuild(end.isoformat())
+                if config.get("auto_backup", "1") == "1":
+                    folder = config.get("backup_dir") or Path(path).parent / "backups"
+                    try:
+                        Backups(app).auto(folder, int(config.get("retain", "14")))
+                    except (OSError, ValueError) as error:
+                        errors.append(f"自动备份失败：{error}")
+                return errors
+            finally:
+                app.close()
+
+        def done(result, error):
+            if error or result:
+                self.statusBar().showMessage(error or f"本地数据可用 · {len(result)} 项更新或备份提示", 15000)
+                if forced:
+                    QMessageBox.information(self, "数据更新", error or "\n".join(result[:12]))
+            else:
+                self.statusBar().showMessage("数据已更新", 5000)
+            attempt(self, self.refresh)
+
+        if self.start_work(task, done):
+            self.statusBar().showMessage("处理净值、定投任务和本地备份…")
+
+    def closeEvent(self, event):
+        if self.busy():
+            self.statusBar().showMessage("后台操作完成后即可退出。", 5000)
+            event.ignore()
+        else:
+            super().closeEvent(event)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="个人基金定投管理系统")
+    parser.add_argument("--database", type=Path, default=default_db())
+    parser.add_argument("--smoke-test", action="store_true")
+    args = parser.parse_args(argv)
+    qt = QApplication(sys.argv[:1])
+    qt.setStyle("Fusion")
+    qt.setStyleSheet(STYLE)
+    if args.smoke_test:
+        with TemporaryDirectory() as path:
+            app = Application(Path(path) / "smoke.sqlite3")
+            try:
+                app.store.save_fund("000001", "窗口自检")
+                window = Window(app, autostart=False)
+                window.show()
+                window.funds.list.selectRow(0)
+                window.funds.open_detail()
+                assert window.funds.detail.title.text().startswith("000001")
+                for row in range(window.nav.count()):
+                    window.nav.setCurrentRow(row)
+                    qt.processEvents()
+                window.close()
+            finally:
+                app.close()
+        return 0
+    app = Application(args.database)
+    try:
+        window = Window(app)
+        window.show()
+        return qt.exec()
+    finally:
+        app.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
