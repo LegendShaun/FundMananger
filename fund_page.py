@@ -1,11 +1,15 @@
 from datetime import timedelta
+from pathlib import Path
 
-from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QInputDialog, QLabel, QMessageBox,
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QInputDialog, QLabel, QMessageBox,
                                QStackedWidget, QTabWidget, QVBoxLayout, QWidget)
 
 from dashboard import Dashboard
+from fund_catalog import CACHE_NAME, fetch_catalog, read_catalog
+from fund_form import FundForm
 from scheduler import today
-from ui_common import attempt, button, confirmed, fields, fmt, iso, populate, selected, table
+from ui_common import Work, attempt, button, confirmed, fields, fmt, iso, populate, selected, table
 
 STATE = {"running": "运行中", "paused": "已暂停", "ended": "已终止"}
 STATUS = {"pending": "待检查", "waiting_nav": "待净值", "failed": "失败", "filled": "模拟成交"}
@@ -25,6 +29,9 @@ class FundPage(QStackedWidget):
     def __init__(self, app, lookup, on_change):
         super().__init__()
         self.app, self.lookup, self.on_change = app, lookup, on_change
+        self.catalog_path = None if app.path == ":memory:" else Path(app.path).parent / CACHE_NAME
+        self.catalog = self.catalog_form = self.catalog_worker = None
+        self.catalog_fresh = False
         listing = QWidget()
         layout = QVBoxLayout(listing)
         self.archived = QCheckBox("查看已归档")
@@ -60,14 +67,52 @@ class FundPage(QStackedWidget):
         self.on_change()
 
     def create(self):
-        form = fields(self, "新增基金", [("code", "基金代码", ""), ("name", "基金名称（留空联网查找）", ""),
-                                        ("kind", "基金类型", "")])
-        if not form:
-            return
+        if not self.catalog_fresh:
+            cached, self.catalog_fresh = read_catalog(self.catalog_path)
+            if self.catalog is None or cached.entries:
+                self.catalog = cached
+        available = self.app.settings().get("primary", "1") == "1"
+        status = "输入代码、名称或拼音，点击建议或按 ↓、Enter 选中。"
+        if available and not self.catalog_fresh:
+            status = "正在加载基金目录。可以先输入搜索或手动填写。"
+        elif not self.catalog.entries:
+            status = "本地没有基金目录。可手动输入代码、名称和类型。"
+        dialog = FundForm(self, self.catalog, status, self.fund_exists)
+        self.catalog_form = dialog
+        if available and not self.catalog_fresh and self.catalog_worker is None:
+            self.catalog_worker = Work(self, lambda: fetch_catalog(self.catalog_path))
+            self.catalog_worker.outcome.connect(self.catalog_loaded, Qt.ConnectionType.QueuedConnection)
+            self.catalog_worker.finished.connect(self.catalog_finished)
+            self.catalog_worker.start()
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            form = dialog.values()
+        finally:
+            self.catalog_form = None
+            dialog.deleteLater()
         if form["name"]:
             self.create_with_holdings(form)
         else:
             self.lookup(form["code"], lambda name, kind: self.finish_lookup(form, name, kind))
+
+    def fund_exists(self, code):
+        return self.app.store.db.execute("SELECT 1 FROM funds WHERE code=?", (code,)).fetchone() is not None
+
+    def catalog_loaded(self, catalog, error):
+        if not error:
+            self.catalog, self.catalog_fresh = catalog, True
+            status = "输入代码、名称或拼音，点击建议或按 ↓、Enter 选中。"
+        elif self.catalog.entries:
+            status = "目录更新失败，当前使用本地基金目录。"
+        else:
+            status = "基金目录暂不可用，仍可手动填写。"
+        if self.catalog_form is not None:
+            self.catalog_form.update_catalog(self.catalog, status)
+
+    def catalog_finished(self):
+        worker, self.catalog_worker = self.catalog_worker, None
+        worker.deleteLater()
 
     def finish_lookup(self, form, name, kind):
         entry = fields(self, "确认基金档案", [("name", "基金名称", name), ("kind", "基金类型", form["kind"] or kind)])

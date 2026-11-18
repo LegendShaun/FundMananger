@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 
-from PySide6.QtCore import QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QListWidget, QMainWindow, QMessageBox,
                                QStackedWidget, QVBoxLayout, QWidget)
 
@@ -15,7 +15,7 @@ from data_page import DataPage, SettingsPage
 from fund_page import FundPage
 from market import Eastmoney, EastmoneyArchive, JsonSource
 from scheduler import CHINA, today
-from ui_common import attempt
+from ui_common import Work, attempt
 
 STYLE = """
 QWidget { background: #101820; color: #e8eff5; font-family: "Microsoft YaHei UI"; font-size: 13px; }
@@ -43,20 +43,6 @@ def sources(config):
     elif active:
         active.append(EastmoneyArchive())
     return active
-
-
-class Work(QThread):
-    outcome = Signal(object, str)
-
-    def __init__(self, parent, task):
-        super().__init__(parent)
-        self.task = task
-
-    def run(self):
-        try:
-            self.outcome.emit(self.task(), "")
-        except Exception as error:
-            self.outcome.emit(None, str(error))
 
 
 class Window(QMainWindow):
@@ -196,7 +182,7 @@ class Window(QMainWindow):
             self.statusBar().showMessage("处理净值、定投任务和本地备份…")
 
     def closeEvent(self, event):
-        if self.busy():
+        if self.busy() or self.funds.catalog_worker is not None:
             self.statusBar().showMessage("后台操作完成后即可退出。", 5000)
             event.ignore()
         else:

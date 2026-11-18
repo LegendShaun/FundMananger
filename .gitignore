@@ -10,3 +10,4 @@ __pycache__/
 *-shm
 build/
 dist/
+fund-catalog.cache.json

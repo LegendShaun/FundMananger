@@ -1,11 +1,24 @@
-from datetime import date
 from decimal import Decimal
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QThread, Qt, Signal
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHeaderView,
                                QLineEdit, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem)
 
 from scheduler import today
+
+
+class Work(QThread):
+    outcome = Signal(object, str)
+
+    def __init__(self, parent, task):
+        super().__init__(parent)
+        self.task = task
+
+    def run(self):
+        try:
+            self.outcome.emit(self.task(), "")
+        except Exception as error:
+            self.outcome.emit(None, str(error))
 
 
 def fmt(value, places=2):
