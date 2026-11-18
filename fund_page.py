@@ -1,0 +1,328 @@
+from datetime import timedelta
+
+from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QInputDialog, QLabel, QMessageBox,
+                               QStackedWidget, QTabWidget, QVBoxLayout, QWidget)
+
+from dashboard import Dashboard
+from scheduler import today
+from ui_common import attempt, button, confirmed, fields, fmt, iso, populate, selected, table
+
+STATE = {"running": "运行中", "paused": "已暂停", "ended": "已终止"}
+STATUS = {"pending": "待检查", "waiting_nav": "待净值", "failed": "失败", "filled": "模拟成交"}
+KINDS = {"initial": "初始持仓", "buy": "买入", "sell": "卖出", "cash": "现金分红", "reinvest": "红利再投资"}
+FREQUENCIES = {"每日": "daily", "每周": "weekly", "每月": "monthly"}
+
+
+def toolbar(*widgets):
+    layout = QHBoxLayout()
+    for widget in widgets:
+        layout.addWidget(widget)
+    layout.addStretch()
+    return layout
+
+
+class FundPage(QStackedWidget):
+    def __init__(self, app, lookup, on_change):
+        super().__init__()
+        self.app, self.lookup, self.on_change = app, lookup, on_change
+        listing = QWidget()
+        layout = QVBoxLayout(listing)
+        self.archived = QCheckBox("查看已归档")
+        self.archived.toggled.connect(self.refresh)
+        self.list = table(["基金代码", "基金名称", "类型", "添加日期", "份额", "持仓成本", "市值"])
+        self.list.cellDoubleClicked.connect(lambda *_: self.open_detail())
+        layout.addLayout(toolbar(
+            button("新增基金", self.create), button("编辑档案", self.edit),
+            button("基金详情", self.open_detail), button("上移", lambda: self.move(-1)),
+            button("下移", lambda: self.move(1)), button("归档／启用", self.archive),
+            button("删除", self.delete), self.archived,
+        ))
+        layout.addWidget(self.list)
+        self.addWidget(listing)
+        self.detail = FundDetail(app, self.changed)
+        self.detail.back.clicked.connect(lambda: self.setCurrentIndex(0))
+        self.addWidget(self.detail)
+
+    def refresh(self):
+        old = selected(self.list)
+        funds = self.app.store.funds(self.archived.isChecked())
+        metrics = [self.app.history.at(iso(), fund=row["code"]) for row in funds]
+        keys = [row["code"] for row in funds]
+        populate(self.list, [(row["code"], row["name"], row["kind"], row["added"],
+                              fmt(metric.shares, 4), fmt(metric.cost), fmt(metric.value))
+                             for row, metric in zip(funds, metrics)], keys)
+        if old in keys:
+            self.list.selectRow(keys.index(old))
+        if self.currentIndex() == 1:
+            self.detail.refresh()
+
+    def changed(self):
+        self.on_change()
+
+    def create(self):
+        form = fields(self, "新增基金", [("code", "基金代码", ""), ("name", "基金名称（留空联网查找）", ""),
+                                        ("kind", "基金类型", "")])
+        if not form:
+            return
+        if form["name"]:
+            self.create_with_holdings(form)
+        else:
+            self.lookup(form["code"], lambda name, kind: self.finish_lookup(form, name, kind))
+
+    def finish_lookup(self, form, name, kind):
+        entry = fields(self, "确认基金档案", [("name", "基金名称", name), ("kind", "基金类型", form["kind"] or kind)])
+        if entry:
+            self.create_with_holdings(dict(form, **entry))
+
+    def create_with_holdings(self, form):
+        text, ok = QInputDialog.getMultiLineText(self, "录入多平台初始持仓",
+            "每个平台一行，用半角逗号分隔：平台、日期、份额、成本、平均成本（选填）。\n留空可直接建立档案。")
+        if not ok:
+            return
+
+        def save():
+            holdings = []
+            for line in text.splitlines():
+                if not line.strip():
+                    continue
+                row = [part.strip() for part in line.split(",")]
+                if len(row) == 4:
+                    row.append("")
+                if len(row) != 5:
+                    raise ValueError("每行需要四或五个以逗号分隔的字段")
+                holdings.append(row)
+            self.app.store.save_fund(**form, holdings=holdings)
+        attempt(self, save, self.changed)
+
+    def edit(self):
+        code = selected(self.list)
+        if not code:
+            return
+        row = self.app.store.db.execute("SELECT * FROM funds WHERE code=?", (code,)).fetchone()
+        entry = fields(self, f"编辑基金 {code}", [("name", "基金名称", row["name"]), ("kind", "基金类型", row["kind"])])
+        if entry:
+            attempt(self, lambda: self.app.store.save_fund(code, **entry, edit=True), self.changed)
+
+    def open_detail(self):
+        code = selected(self.list)
+        if code:
+            self.detail.code = code
+            self.detail.tabs.setCurrentIndex(0)
+            self.setCurrentIndex(1)
+            attempt(self, self.detail.refresh)
+
+    def move(self, offset):
+        code = selected(self.list)
+        if code:
+            attempt(self, lambda: self.app.store.move(code, offset), self.changed)
+
+    def archive(self):
+        code = selected(self.list)
+        if code:
+            attempt(self, lambda: self.app.store.archive(code, not self.archived.isChecked()), self.changed)
+
+    def delete(self):
+        code = selected(self.list)
+        if code and confirmed(self, "删除基金", f"确定删除 {code}？有历史记录的基金可归档。"):
+            attempt(self, lambda: self.app.store.delete(code), self.changed)
+
+
+class FundDetail(QWidget):
+    def __init__(self, app, changed):
+        super().__init__()
+        self.app, self.changed = app, changed
+        self.db, self.code = app.store.db, None
+        layout = QVBoxLayout(self)
+        self.back, self.title = button("返回基金列表", lambda: None), QLabel()
+        self.title.setObjectName("heading")
+        layout.addLayout(toolbar(self.back, self.title))
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs)
+        self.overview = Dashboard(app, detail=True)
+        self.tabs.addTab(self.overview, "整体持仓与图表")
+        self.positions = table(["平台", "来源", "申请日期", "确认日期", "剩余份额", "剩余成本"])
+        self.tab("平台持仓批次", self.positions, button("添加平台初始持仓", self.initial))
+        self.plans = table(["编号", "版本", "状态", "平台", "金额", "频率", "原费率", "折扣", "生效时间"])
+        self.preview = QLabel()
+        self.preview.setWordWrap(True)
+        plan = self.tab("定投计划", self.plans, button("新建／编辑计划", self.plan),
+                        button("暂停", lambda: self.state("paused")), button("恢复", lambda: self.state("running")),
+                        button("终止", lambda: self.state("ended")))
+        plan.layout().addWidget(self.preview)
+        self.executions = table(["计划", "版本", "计划日期", "成交日期", "平台", "状态", "金额", "净值", "费", "份额"])
+        self.tab("模拟定投记录", self.executions, button("修正所选模拟成交", self.correct))
+        self.transactions = table(["来源", "平台", "类型", "申请日期", "确认日期", "金额", "净值", "份额", "费用"])
+        self.tab("交易与分红", self.transactions, *[button(KINDS[kind], lambda _, k=kind: self.trade(k))
+                                             for kind in ("buy", "sell", "cash", "reinvest")],
+                 button("设置赎回费率", self.redemption), button("查看赎回明细", self.sale_details))
+        self.quotes = table(["日期", "单位净值", "申购状态", "净值来源", "状态来源", "公布时间", "最后更新", "状态"])
+        self.tab("历史净值", self.quotes, button("手动录入／修正", self.quote))
+
+    def tab(self, label, grid, *actions):
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.addLayout(toolbar(*actions))
+        layout.addWidget(grid)
+        self.tabs.addTab(widget, label)
+        return widget
+
+    def refresh(self):
+        fund = self.db.execute("SELECT * FROM funds WHERE code=?", (self.code,)).fetchone()
+        if fund is None:
+            self.parentWidget().setCurrentIndex(0)
+            return
+        self.title.setText(f'{self.code} · {fund["name"]}  {fund["kind"]}')
+        self.overview.refresh(self.code)
+        accounts, self.sales = self.app.ledger.replay(fund=self.code, through=iso())
+        populate(self.positions, [(platform, lot.source, lot.day, lot.confirmed, fmt(lot.shares, 4), fmt(lot.cost))
+                                  for (_, platform), account in accounts.items() for lot in account.lots])
+        versions = self.db.execute("""
+            SELECT p.state,v.* FROM plans p JOIN plan_versions v ON v.plan=p.id
+            WHERE p.fund=? ORDER BY p.id DESC,v.version DESC
+        """, (self.code,)).fetchall()
+        populate(self.plans, [(row["plan"], row["version"], STATE[row["state"]], row["platform"], row["amount"],
+                              next(label for label, key in FREQUENCIES.items() if key == row["frequency"]),
+                              row["rate"] + "%", row["discount"] + " 折", row["effective"])
+                             for row in versions], [row["plan"] for row in versions])
+        active = next((row for row in versions if row["state"] == "running"), None)
+        upcoming = []
+        if active and not fund["archived"]:
+            start = today() + timedelta(days=1)
+            upcoming = [day.isoformat() for day, _ in self.app.scheduler.dates(
+                active["plan"], start, start + timedelta(days=100))][:5]
+        self.preview.setText("未来计划日期 " + ("、".join(upcoming) if upcoming else "—"))
+        records = self.db.execute("""
+            SELECT e.*, o.plan overridden, o.failed, COALESCE(o.day,e.day) actual_day,
+                COALESCE(o.amount,v.amount) amount, COALESCE(o.platform,v.platform) platform,
+                COALESCE(o.nav,e.nav) actual_nav, COALESCE(o.shares,e.shares) actual_shares,
+                COALESCE(o.fee,e.fee) actual_fee
+            FROM plans p JOIN executions e ON p.id=e.plan
+            JOIN plan_versions v ON v.plan=e.plan AND v.version=e.version
+            LEFT JOIN execution_overrides o ON o.plan=e.plan AND o.execution_day=e.day
+            WHERE p.fund=? ORDER BY e.day DESC,e.plan DESC
+        """, (self.code,)).fetchall()
+        self.execution_rows = {f'{row["plan"]}/{row["day"]}': row for row in records}
+        populate(self.executions, [(row["plan"], row["version"], row["day"], row["actual_day"], row["platform"],
+                                   "已修正为失败" if row["failed"] else STATUS[row["status"]]
+                                   + ("（已修正）" if row["overridden"] else ""), fmt(row["amount"]),
+                                   fmt(row["actual_nav"], 4), fmt(row["actual_fee"]), fmt(row["actual_shares"], 4))
+                                  for row in records], list(self.execution_rows))
+        events = self.app.ledger.events(fund=self.code)
+        populate(self.transactions, [(row["source"], row["platform"], KINDS[row["kind"]], row["day"], row["confirmed"],
+                                      fmt(row["amount"]), fmt(row["nav"], 4), fmt(row["shares"], 4),
+                                      fmt(sum(part["fee"] for part in self.sales[row["ordinal"]])
+                                          if row["kind"] == "sell" and row["ordinal"] in self.sales else row["fee"]))
+                                     for row in reversed(events)],
+                 [row["ordinal"] if row["kind"] == "sell" else None for row in reversed(events)])
+        quotes = self.db.execute("""
+            SELECT days.day, m.nav,m.subscription_open,s.nav_source,s.status_source,s.published,s.updated,c.detail
+            FROM (SELECT day FROM market_days WHERE fund=? UNION SELECT day FROM quote_conflicts WHERE fund=?) days
+            LEFT JOIN market_days m ON m.fund=? AND m.day=days.day
+            LEFT JOIN quote_sources s ON s.fund=? AND s.day=days.day
+            LEFT JOIN quote_conflicts c ON c.fund=? AND c.day=days.day ORDER BY day DESC
+        """, (self.code,) * 5).fetchall()
+        populate(self.quotes, [(row["day"], row["nav"], {None: "未知", 0: "关闭", 1: "可申购"}[row["subscription_open"]],
+                               row["nav_source"], row["status_source"], row["published"], row["updated"],
+                               "来源冲突" if row["detail"] else "") for row in quotes],
+                 [row["day"] for row in quotes])
+
+    def initial(self):
+        row = self.db.execute("SELECT name, kind FROM funds WHERE code=?", (self.code,)).fetchone()
+        entry = fields(self, "添加平台初始持仓", [("platform", "平台", ""), ("day", "起始日期", iso()),
+                       ("shares", "持有份额", ""), ("cost", "持仓成本", ""), ("average", "平均成本（选填）", "")])
+        if entry:
+            attempt(self, lambda: self.app.store.save_fund(
+                self.code, row["name"], row["kind"], [tuple(entry.values())], edit=True), self.changed)
+
+    def plan(self):
+        previous = self.db.execute("""
+            SELECT p.state,v.* FROM plans p JOIN plan_versions v ON v.plan=p.id
+            WHERE p.fund=? ORDER BY p.id DESC,v.version DESC LIMIT 1
+        """, (self.code,)).fetchone()
+        values = dict(previous) if previous else {}
+        plan_id = values.get("plan") if values.get("state") != "ended" else None
+        frequency = values.get("frequency", "daily")
+        options = dict(sorted(FREQUENCIES.items(), key=lambda item: item[1] != frequency))
+        month_end = {"月末执行": True, "跳过当月": False}
+        if values.get("month_end") == 0:
+            month_end = dict(reversed(list(month_end.items())))
+        entry = fields(self, "修改定投计划" if plan_id else "创建定投计划", [
+            ("platform", "购买平台", values.get("platform", "")), ("amount", "投入金额", values.get("amount", "")),
+            ("frequency", "频率", options), ("day", "每周星期（1–7）或每月日期（1–31）", values.get("day", 1)),
+            ("month_end", "当月没有指定日期", month_end), ("rate", "原始申购费率（%）", values.get("rate", "0")),
+            ("discount", "申购折扣（折；10 为原价）", values.get("discount", "10")),
+        ])
+        if entry:
+            attempt(self, lambda: self.app.plans.save(self.code, plan=plan_id, **entry), self.changed)
+
+    def state(self, state):
+        plan = selected(self.plans)
+        if plan is None:
+            QMessageBox.information(self, "定投计划", "请先选中计划或版本")
+            return
+        if state == "ended" and not confirmed(self, "结束定投计划", "确认永久终止所选计划？"):
+            return
+        attempt(self, lambda: self.app.plans.change_state(plan, state), self.changed)
+
+    def correct(self):
+        row = self.execution_rows.get(selected(self.executions))
+        if row is None or row["status"] != "filled":
+            QMessageBox.information(self, "模拟成交修正", "请选择一条已模拟成交的记录")
+            return
+        entry = fields(self, "修正模拟成交", [("platform", "实际平台", row["platform"]),
+                       ("day", "实际成交日期", row["actual_day"]), ("amount", "实际投入", row["amount"]),
+                       ("nav", "实际单位净值", row["actual_nav"]), ("shares", "确认份额", row["actual_shares"]),
+                       ("fee", "实际申购费", row["actual_fee"]), ("failed", "成交结果",
+                        {"失败": True, "成交": False} if row["failed"] else {"成交": False, "失败": True})])
+        if entry:
+            attempt(self, lambda: self.app.ledger.correct_execution(row["plan"], row["day"], **entry), self.changed)
+
+    def trade(self, kind):
+        specs = [("platform", "平台", ""), ("day", "申请／分红日期", iso()),
+                 ("confirmed", "确认日期", iso())]
+        if kind in ("cash", "reinvest"):
+            specs += [("record_day", "权益登记日", iso()), ("ex_day", "除息日", iso())]
+        if kind != "sell":
+            specs.append(("amount", "到账／再投资金额" if kind in ("cash", "reinvest") else "投入金额（含费）", ""))
+        if kind != "cash":
+            specs += [("nav", "确认单位净值", ""), ("shares", "确认份额" if kind == "sell" else "确认份额（选填）", "")]
+        if kind in ("sell", "buy"):
+            specs.append(("fee", "实际费用（赎回可留空按规则计算）" if kind == "sell" else "申购费", ""))
+        entry = fields(self, f"录入{KINDS[kind]}", specs)
+        if entry:
+            attempt(self, lambda: self.app.ledger.record(
+                self.code, entry.pop("platform"), kind, **entry), self.changed)
+
+    def redemption(self):
+        current = self.db.execute("SELECT * FROM fee_schedules WHERE fund=? ORDER BY id DESC LIMIT 1",
+                                  (self.code,)).fetchone()
+        import json
+        tiers = "，".join(f"{day}:{rate}" for day, rate in json.loads(current["tiers"])) if current else ""
+        options = {"赎回申请日": "request", "赎回确认日": "confirmation"}
+        if current and current["basis"] == "confirmation":
+            options = dict(reversed(list(options.items())))
+        entry = fields(self, "赎回费率阶梯", [("tiers", "起始持有天数:费率%，逗号分隔", tiers),
+                       ("basis", "持有期限截止日", options)])
+        if entry:
+            attempt(self, lambda: self.app.ledger.redemption_rules(
+                self.code, [part.split(":") for part in entry["tiers"].replace("，", ",").split(",")],
+                entry["basis"]), self.changed)
+
+    def sale_details(self):
+        sale = selected(self.transactions)
+        if sale in self.sales:
+            text = "\n".join(f'{part["day"]} · {fmt(part["shares"], 4)} 份 · {part["days"]} 天 · '
+                             f'{fmt(part["rate"])}% · 费 {fmt(part["fee"])} · '
+                             f'到账 {fmt(part["proceeds"])} · 收益 {fmt(part["realized"])}'
+                             for part in self.sales[sale])
+            QMessageBox.information(self, "FIFO 赎回批次", text)
+
+    def quote(self):
+        day = selected(self.quotes) or iso()
+        row = self.app.market.metadata(self.db, self.code, day)
+        entry = fields(self, "手动净值／申购状态", [("day", "交易日期", day),
+                       ("nav", "单位净值（可留空）", row["nav"] if row else ""),
+                       ("opened", "申购状态", {"保留": None, "开放申购": True, "不开放／非交易日": False})])
+        if entry:
+            entry["nav"] = entry["nav"] or None
+            attempt(self, lambda: self.app.market.manual(self.code, **entry), self.changed)
