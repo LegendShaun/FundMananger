@@ -219,7 +219,7 @@ class FundDetail(QWidget):
             FROM (SELECT day FROM market_days WHERE fund=? UNION SELECT day FROM quote_conflicts WHERE fund=?) days
             LEFT JOIN market_days m ON m.fund=? AND m.day=days.day
             LEFT JOIN quote_sources s ON s.fund=? AND s.day=days.day
-            LEFT JOIN quote_conflicts c ON c.fund=? AND c.day=days.day ORDER BY day DESC
+            LEFT JOIN quote_conflicts c ON c.fund=? AND c.day=days.day ORDER BY days.day DESC
         """, (self.code,) * 5).fetchall()
         populate(self.quotes, [(row["day"], row["nav"], {None: "未知", 0: "关闭", 1: "可申购"}[row["subscription_open"]],
                                row["nav_source"], row["status_source"], row["published"], row["updated"],

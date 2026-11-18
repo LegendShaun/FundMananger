@@ -213,12 +213,17 @@ def main(argv=None):
         with TemporaryDirectory() as path:
             app = Application(Path(path) / "smoke.sqlite3")
             try:
-                app.store.save_fund("000001", "窗口自检")
+                app.store.save_fund("000001", "窗口自检", holdings=[("测试平台", "2026-01-01", 10, 12, "1.2")])
+                app.market.manual("000001", "2026-01-02", nav="1.5")
                 window = Window(app, autostart=False)
                 window.show()
                 window.funds.list.selectRow(0)
-                window.funds.open_detail()
+                window.funds.detail.code = "000001"
+                window.funds.setCurrentIndex(1)
+                window.funds.detail.refresh()
                 assert window.funds.detail.title.text().startswith("000001")
+                assert window.funds.detail.positions.rowCount() == 1
+                assert window.funds.detail.quotes.rowCount() == 1
                 for row in range(window.nav.count()):
                     window.nav.setCurrentRow(row)
                     qt.processEvents()
