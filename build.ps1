@@ -9,7 +9,7 @@ try {
     }
     & $python -m unittest
     if ($LASTEXITCODE -ne 0) { throw 'Unit tests failed.' }
-    & $python -m PyInstaller --noconfirm --onefile --windowed --name FundManager --specpath build main.py
+    & $python -m PyInstaller --noconfirm FundManager.spec
     if ($LASTEXITCODE -ne 0) { throw 'Packaging failed.' }
 
     $package = Join-Path $PSScriptRoot 'dist\FundManager.exe'
