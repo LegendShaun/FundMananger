@@ -1,6 +1,7 @@
 import argparse
 from datetime import datetime
 from pathlib import Path
+import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 
@@ -8,7 +9,7 @@ from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QListWidget, QMainWindow, QMessageBox,
                                QStackedWidget, QVBoxLayout, QWidget)
 
-from application import Application, backup_directory, default_db
+from application import Application, backup_directory, default_db, preferred_db
 from backup import Backups
 from dashboard import Dashboard
 from data_page import DataPage, SettingsPage
@@ -51,6 +52,7 @@ class Window(QMainWindow):
         super().__init__()
         self.app, self.worker = app, None
         self.new_funds_to_refresh = set()
+        self.next_database = None
         self.setWindowTitle("个人基金定投管理系统")
         self.resize(1230, 780)
         self.setMinimumSize(940, 620)
@@ -72,7 +74,7 @@ class Window(QMainWindow):
         self.dashboard = Dashboard(app)
         self.funds = FundPage(app, self.lookup, self.changed, self.fund_added)
         self.data = DataPage(app, self.changed, lambda: self.poll(forced=True), self.busy)
-        self.settings = SettingsPage(app, self.changed)
+        self.settings = SettingsPage(app, self.changed, self.relocate_database)
         for page in (self.dashboard, self.funds, self.data, self.settings):
             self.stack.addWidget(page)
         self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
@@ -87,6 +89,15 @@ class Window(QMainWindow):
 
     def busy(self):
         return self.worker is not None
+
+    def relocate_database(self, destination):
+        if self.busy() or self.funds.catalog_worker is not None:
+            raise ValueError("请等后台更新结束后再更改数据库位置")
+        moved = self.app.relocate(destination)
+        if moved is not None:
+            self.next_database = moved
+            self.timer.stop()
+            QApplication.exit()
 
     def refresh(self):
         self.dashboard.refresh()
@@ -153,6 +164,8 @@ class Window(QMainWindow):
             self.statusBar().showMessage("正在查询基金档案…", 5000)
 
     def poll(self, forced=False, *, codes=None):
+        if self.next_database is not None:
+            return
         if self.busy():
             self.statusBar().showMessage("后台更新正在运行", 5000)
             return
@@ -206,7 +219,7 @@ class Window(QMainWindow):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="个人基金定投管理系统")
-    parser.add_argument("--database", type=Path, default=default_db())
+    parser.add_argument("--database", type=Path)
     parser.add_argument("--smoke-test", action="store_true")
     args = parser.parse_args(argv)
     qt = QApplication(sys.argv[:1])
@@ -242,13 +255,30 @@ def main(argv=None):
             finally:
                 app.close()
         return 0
-    app = Application(args.database)
-    try:
-        window = Window(app)
-        window.show()
-        return qt.exec()
-    finally:
-        app.close()
+    location = args.database or preferred_db()
+    if args.database is None and location != default_db() and not location.is_file():
+        QMessageBox.critical(None, "数据库不可用", f"找不到已选择的数据库：\n{location}")
+        return 1
+    page = 0
+    while True:
+        try:
+            app = Application(location)
+        except (OSError, sqlite3.Error) as error:
+            QMessageBox.critical(None, "无法打开数据库", f"{location}\n{error}")
+            return 1
+        try:
+            window = Window(app)
+            window.nav.setCurrentRow(page)
+            window.show()
+            result = qt.exec()
+            next_database = window.next_database
+            window.hide()
+            window.deleteLater()
+        finally:
+            app.close()
+        if next_database is None:
+            return result
+        location, page = next_database, 3
 
 
 if __name__ == "__main__":

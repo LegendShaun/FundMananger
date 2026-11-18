@@ -86,14 +86,15 @@ class DataPage(QWidget):
 
 
 class SettingsPage(QWidget):
-    def __init__(self, app, on_change):
+    def __init__(self, app, on_change, relocate):
         super().__init__()
-        self.app, self.on_change = app, on_change
+        self.app, self.on_change, self.relocate = app, on_change, relocate
         layout = QVBoxLayout(self)
         self.details = QLabel()
         self.details.setWordWrap(True)
         layout.addWidget(self.details)
-        layout.addLayout(toolbar(button("选择备份目录", self.choose_backup_directory),
+        layout.addLayout(toolbar(button("更改数据库位置", self.choose_database),
+                                 button("选择备份目录", self.choose_backup_directory),
                                  button("编辑数据源、刷新和备份设置", self.edit)))
         layout.addStretch()
 
@@ -108,6 +109,18 @@ class SettingsPage(QWidget):
             f"备份目录  {backup_directory(self.app.path, config)}\n"
             f"历史备份保留数  {config.get('retain', '14')}"
         )
+
+    def choose_database(self):
+        name, _ = QFileDialog.getSaveFileName(
+            self, "选择数据库的新保存位置", str(Path(self.app.path)),
+            "SQLite 数据库 (*.sqlite3 *.sqlite *.db)",
+            options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if name:
+            destination = Path(name)
+            if not destination.suffix:
+                destination = destination.with_suffix(".sqlite3")
+            attempt(self, lambda: self.relocate(destination))
 
     def choose_backup_directory(self):
         current = backup_directory(self.app.path, self.app.settings())
