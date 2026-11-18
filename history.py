@@ -1,0 +1,144 @@
+from bisect import bisect_right
+from dataclasses import dataclass
+from datetime import date, timedelta
+from itertools import groupby
+from decimal import Decimal
+import json
+
+from ledger import ZERO, day_string
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    day: str
+    shares: Decimal
+    cost: Decimal
+    average: Decimal | None
+    nav: Decimal | None
+    nav_day: str | None
+    value: Decimal | None
+    unrealized: Decimal | None
+    unrealized_pct: Decimal | None
+    invested: Decimal
+    proceeds: Decimal
+    dividends: Decimal
+    realized: Decimal
+    cumulative: Decimal | None
+    cumulative_pct: Decimal | None
+
+
+def ratio(numerator, denominator):
+    return numerator * 100 / denominator if numerator is not None and denominator > 0 else None
+
+
+class History:
+    def __init__(self, ledger):
+        self.ledger = ledger
+        self.store = ledger.store
+        self.store.db.executescript("""
+            CREATE TABLE IF NOT EXISTS daily_snapshots (
+                day TEXT NOT NULL, fund TEXT NOT NULL, platform TEXT NOT NULL,
+                payload TEXT NOT NULL, PRIMARY KEY(day,fund,platform)
+            );
+        """)
+        for table in ("initial_holdings", "transactions", "executions", "execution_overrides", "market_days"):
+            for action in ("INSERT", "UPDATE", "DELETE"):
+                self.store.db.execute(f"""
+                    CREATE TRIGGER IF NOT EXISTS invalidate_{table}_{action.lower()}
+                    AFTER {action} ON {table}
+                    BEGIN DELETE FROM daily_snapshots; END
+                """)
+
+    def earliest(self, default):
+        value = self.store.db.execute("""
+            SELECT min(day) FROM (
+                SELECT min(day) day FROM market_days WHERE nav IS NOT NULL
+                UNION ALL SELECT min(confirmed) FROM transactions
+                UNION ALL SELECT min(day) FROM initial_holdings
+                UNION ALL SELECT min(day) FROM executions WHERE status='filled'
+                UNION ALL SELECT min(day) FROM execution_overrides WHERE failed=0
+            )
+        """).fetchone()[0]
+        return min(value, default) if value else default
+
+    def series(self, start, end, *, fund=None, platform=None):
+        start, end = day_string(start), day_string(end)
+        if start > end:
+            raise ValueError("开始日期必须早于结束日期")
+        events = self.ledger.events(fund=fund, platform=platform, through=end)
+        groups = iter(groupby(events, key=lambda row: row["confirmed"]))
+        pending = next(groups, None)
+        db = self.store.db
+        rules = {row["id"]: (row["basis"], json.loads(row["tiers"]))
+                 for row in db.execute("SELECT * FROM fee_schedules")}
+        quotes = {}
+        for code, day, nav in db.execute("""
+            SELECT fund,day,nav FROM market_days WHERE nav IS NOT NULL AND day<=?
+            AND (? IS NULL OR fund=?) ORDER BY day
+        """, (end, fund, fund)):
+            days, values = quotes.setdefault(code, ([], []))
+            days.append(day)
+            values.append(Decimal(nav))
+
+        accounts = {}
+        def quote(code, day):
+            days, values = quotes.get(code, ([], []))
+            index = bisect_right(days, day) - 1
+            return (values[index], days[index]) if index >= 0 else (None, None)
+
+        current = date.fromisoformat(start)
+        finish = date.fromisoformat(end)
+        while current <= finish:
+            day = current.isoformat()
+            while pending and pending[0] <= day:
+                for event in pending[1]:
+                    self.ledger.apply(event, accounts, rules, {})
+                pending = next(groups, None)
+            nav, nav_day = quote(fund, day)
+            shares = cost = value = invested = proceeds = dividends = realized = ZERO
+            unpriced = False
+            for (code, _), account in accounts.items():
+                qty = account.shares
+                shares += qty
+                cost += account.cost
+                invested += account.invested
+                proceeds += account.proceeds
+                dividends += account.dividends
+                realized += account.realized
+                if qty:
+                    price, _ = quote(code, day)
+                    if price is None:
+                        unpriced = True
+                    else:
+                        value += qty * price
+            unrealized = None if unpriced else value - cost
+            cumulative = None if unpriced else value + proceeds + dividends - invested
+            yield Snapshot(day, shares, cost, cost / shares if shares else None, nav, nav_day,
+                           None if unpriced else value, unrealized, ratio(unrealized, cost),
+                           invested, proceeds, dividends, realized, cumulative,
+                           ratio(cumulative, invested - proceeds))
+            if current == finish:
+                break
+            current += timedelta(days=1)
+
+    def at(self, day, **filters):
+        return next(self.series(day, day, **filters))
+
+    def rebuild(self, end, *, fund=None, platform=None):
+        end = day_string(end)
+        start = self.earliest(end)
+        with self.store.write() as db:
+            db.execute("DELETE FROM daily_snapshots WHERE fund=? AND platform=?", (fund or "", platform or ""))
+            db.executemany("INSERT INTO daily_snapshots VALUES (?,?,?,?)",
+                           ((row.day, fund or "", platform or "", json.dumps(vars(row), default=str))
+                            for row in self.series(start, end, fund=fund, platform=platform)))
+
+    def changes(self, day, **filters):
+        day = date.fromisoformat(day_string(day))
+        current = self.at(day, **filters)
+        previous = self.at(day - timedelta(days=1), **filters)
+        def change(field):
+            left, right = getattr(current, field), getattr(previous, field)
+            return left - right if left is not None and right is not None else None
+        return dict(nav=change("nav"), unrealized=change("unrealized"),
+                    invested=change("invested"), investment_profit=change("cumulative"))
