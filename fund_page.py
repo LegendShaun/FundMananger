@@ -1,7 +1,7 @@
 from datetime import timedelta
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QCollator, QLocale, Qt
 from PySide6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QLabel, QMessageBox,
                                QStackedWidget, QTabWidget, QVBoxLayout, QWidget)
 
@@ -16,6 +16,7 @@ STATE = {"running": "运行中", "paused": "已暂停", "ended": "已终止"}
 STATUS = {"pending": "待检查", "waiting_nav": "待净值", "failed": "失败", "filled": "模拟成交"}
 KINDS = {"initial": "初始持仓", "buy": "买入", "sell": "卖出", "cash": "现金分红", "reinvest": "红利再投资"}
 FREQUENCIES = {"每日": "daily", "每周": "weekly", "每月": "monthly"}
+FUND_SORT_COLUMNS = {1: "name", 5: "value", 6: "unrealized", 7: "unrealized_pct"}
 
 
 def toolbar(*widgets):
@@ -37,13 +38,26 @@ class FundPage(QStackedWidget):
         layout = QVBoxLayout(listing)
         self.archived = QCheckBox("查看已归档")
         self.archived.toggled.connect(self.refresh)
-        self.list = table(["基金代码", "基金名称", "类型", "添加日期", "份额", "持仓成本", "市值"])
+        self.list = table(["基金代码", "基金名称", "添加日期", "份额", "持仓成本", "市值",
+                           "持仓收益额", "持仓收益率"])
+        self.sort_column, self.sort_descending = None, False
+        self.name_collator = QCollator(QLocale("zh_CN"))
+        self.name_collator.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        header = self.list.horizontalHeader()
+        header.setSectionsClickable(True)
+        header.sectionClicked.connect(self.sort_by_column)
+        for column in FUND_SORT_COLUMNS:
+            self.list.horizontalHeaderItem(column).setToolTip("点击排序，再点击切换升降序")
         self.list.cellDoubleClicked.connect(lambda *_: self.open_detail())
+        self.move_up = button("上移", lambda: self.move(-1))
+        self.move_down = button("下移", lambda: self.move(1))
+        self.manual_order = button("恢复手动顺序", self.reset_sort)
+        self.manual_order.setEnabled(False)
         layout.addLayout(toolbar(
             button("新增基金", self.create), button("编辑档案", self.edit),
-            button("基金详情", self.open_detail), button("上移", lambda: self.move(-1)),
-            button("下移", lambda: self.move(1)), button("归档／启用", self.archive),
-            button("删除", self.delete), self.archived,
+            button("基金详情", self.open_detail), self.move_up, self.move_down,
+            button("归档／启用", self.archive), button("删除", self.delete),
+            self.manual_order, self.archived,
         ))
         layout.addWidget(self.list)
         self.addWidget(listing)
@@ -54,15 +68,50 @@ class FundPage(QStackedWidget):
     def refresh(self):
         old = selected(self.list)
         funds = self.app.store.funds(self.archived.isChecked())
-        metrics = [self.app.history.at(iso(), fund=row["code"]) for row in funds]
-        keys = [row["code"] for row in funds]
-        populate(self.list, [(row["code"], row["name"], row["kind"], row["added"],
-                              fmt(metric.shares, 4), fmt(metric.cost), fmt(metric.value))
-                             for row, metric in zip(funds, metrics)], keys)
+        day = iso()
+        records = [(row, self.app.history.at(day, fund=row["code"])) for row in funds]
+        if self.sort_column == 1:
+            records.sort(key=lambda pair: self.name_collator.sortKey(pair[0]["name"]),
+                         reverse=self.sort_descending)
+        elif self.sort_column is not None:
+            field = FUND_SORT_COLUMNS[self.sort_column]
+            available, missing = [], []
+            for pair in records:
+                (missing if getattr(pair[1], field) is None else available).append(pair)
+            available.sort(key=lambda pair: getattr(pair[1], field), reverse=self.sort_descending)
+            records = available + missing
+        keys = [row["code"] for row, _ in records]
+        populate(self.list, [(row["code"], row["name"], row["added"], fmt(metric.shares, 4),
+                              fmt(metric.cost), fmt(metric.value), fmt(metric.unrealized),
+                              fmt(metric.unrealized_pct) + ("%" if metric.unrealized_pct is not None else ""))
+                             for row, metric in records], keys)
         if old in keys:
             self.list.selectRow(keys.index(old))
         if self.currentIndex() == 1:
             self.detail.refresh()
+
+    def sort_by_column(self, column):
+        if column in FUND_SORT_COLUMNS:
+            self.sort_descending = not self.sort_descending if self.sort_column == column else column != 1
+            self.sort_column = column
+            self.refresh()
+        self.update_sort_controls()
+
+    def reset_sort(self):
+        self.sort_column = None
+        self.update_sort_controls()
+        self.refresh()
+
+    def update_sort_controls(self):
+        sorting = self.sort_column is not None
+        header = self.list.horizontalHeader()
+        header.setSortIndicatorShown(sorting)
+        if sorting:
+            order = Qt.SortOrder.DescendingOrder if self.sort_descending else Qt.SortOrder.AscendingOrder
+            header.setSortIndicator(self.sort_column, order)
+        self.move_up.setEnabled(not sorting)
+        self.move_down.setEnabled(not sorting)
+        self.manual_order.setEnabled(sorting)
 
     def changed(self):
         self.on_change()
