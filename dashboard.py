@@ -16,10 +16,13 @@ class Trend(QWidget):
     def __init__(self):
         super().__init__()
         self.setMinimumHeight(230)
-        self.days, self.lines = [], []
+        self.days, self.positions, self.lines = [], [], []
 
     def display(self, rows, lines):
         self.days = [row.day for row in rows]
+        dates = [date.fromisoformat(day).toordinal() for day in self.days]
+        span = dates[-1] - dates[0] if dates else 0
+        self.positions = [(day - dates[0]) / span if span else 0.5 for day in dates]
         self.lines = [(label, [getattr(row, field) for row in rows]) for label, field in lines]
         self.update()
 
@@ -27,8 +30,6 @@ class Trend(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.fillRect(self.rect(), QColor("#18232d"))
-        if not self.days:
-            return
         values = [float(value) for _, line in self.lines for value in line if value is not None]
         if not values:
             painter.setPen(QColor("#b8c9d7"))
@@ -51,20 +52,27 @@ class Trend(QWidget):
                 if value is None:
                     previous = False
                     continue
-                x = 84 + index * width / max(len(line) - 1, 1)
+                x = 84 + self.positions[index] * width
                 y = 28 + height * (high - float(value)) / (high - low)
                 if previous:
                     path.lineTo(x, y)
                 else:
                     path.moveTo(x, y)
-                    painter.drawEllipse(QPointF(x, y), 2, 2)
+                    painter.drawEllipse(QPointF(x, y), 3, 3)
                 previous = True
             painter.drawPath(path)
             start = 85 + self.lines.index((label, line)) * 117
             painter.drawText(QPointF(start, self.height() - 9), label)
         painter.setPen(QColor("#b8c9d7"))
-        painter.drawText(QPointF(84, self.height() - 25), self.days[0])
-        painter.drawText(QPointF(self.width() - 105, self.height() - 25), self.days[-1])
+        baseline = self.height() - 25
+        if len(self.days) == 1:
+            label = self.days[0]
+            center = 84 + width / 2
+            painter.drawText(QPointF(center - painter.fontMetrics().horizontalAdvance(label) / 2, baseline), label)
+        else:
+            painter.drawText(QPointF(84, baseline), self.days[0])
+            label = self.days[-1]
+            painter.drawText(QPointF(84 + width - painter.fontMetrics().horizontalAdvance(label), baseline), label)
 
 
 def months_ago(current, months):
@@ -183,4 +191,7 @@ class Dashboard(QWidget):
             "profit": [("持仓成本", "cost"), ("持仓收益", "unrealized")],
             "price": [("单位净值", "nav"), ("平均成本", "average")],
         }
-        self.chart.display(rows, lines[self.line_mode.currentData()])
+        mode = self.line_mode.currentData()
+        samples = [sample for sample in rows
+                   if (sample.nav_day == sample.day if mode == "price" else sample.holding_observed)]
+        self.chart.display(samples, lines[mode])

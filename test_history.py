@@ -10,6 +10,25 @@ from simulation import Simulation
 
 
 class HistoryTests(unittest.TestCase):
+    def test_observations_exclude_days_filled_in_for_valuation(self):
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        Plans(store)
+        Simulation(store)
+        ledger = Ledger(store)
+        market = Market(ledger)
+        history = History(ledger)
+        store.save_fund("000001", "Held", holdings=[("A", "2026-01-01", 10, 10, 1)])
+        store.save_fund("000002", "Not held")
+        market.manual("000001", "2026-01-08", nav=2)
+        market.manual("000002", "2026-01-09", nav=3)
+        rows = list(history.series("2026-01-02", "2026-01-31", platform="A"))
+        self.assertEqual([row.day for row in rows if row.holding_observed], ["2026-01-08"])
+        self.assertEqual(rows[-1].value, Decimal(20))
+        ledger.record("000001", "A", "buy", "2026-01-15", amount=2, nav=2)
+        self.assertEqual([row.day for row in history.series("2026-01-02", "2026-01-31")
+                          if row.holding_observed], ["2026-01-08", "2026-01-15"])
+
     def test_cash_flows_and_historical_revaluation(self):
         store = Store(":memory:")
         self.addCleanup(store.db.close)

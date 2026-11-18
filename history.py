@@ -25,6 +25,7 @@ class Snapshot:
     realized: Decimal
     cumulative: Decimal | None
     cumulative_pct: Decimal | None
+    holding_observed: bool
 
 
 def ratio(numerator, denominator):
@@ -90,7 +91,9 @@ class History:
         finish = date.fromisoformat(end)
         while current <= finish:
             day = current.isoformat()
+            holding_observed = False
             while pending and pending[0] <= day:
+                holding_observed |= pending[0] == day
                 for event in pending[1]:
                     self.ledger.apply(event, accounts, rules, {})
                 pending = next(groups, None)
@@ -106,7 +109,8 @@ class History:
                 dividends += account.dividends
                 realized += account.realized
                 if qty:
-                    price, _ = quote(code, day)
+                    price, price_day = quote(code, day)
+                    holding_observed |= price_day == day
                     if price is None:
                         unpriced = True
                     else:
@@ -116,7 +120,7 @@ class History:
             yield Snapshot(day, shares, cost, cost / shares if shares else None, nav, nav_day,
                            None if unpriced else value, unrealized, ratio(unrealized, cost),
                            invested, proceeds, dividends, realized, cumulative,
-                           ratio(cumulative, invested - proceeds))
+                           ratio(cumulative, invested - proceeds), holding_observed)
             if current == finish:
                 break
             current += timedelta(days=1)
