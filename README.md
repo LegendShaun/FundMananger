@@ -12,7 +12,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe main.py
 ```
 
-数据库默认保存在 `%LOCALAPPDATA%\FundManager\funds.sqlite3`。可用 `main.py --database 路径` 打开其他数据库。默认自动备份目录在数据库旁的 `backups` 文件夹。使用“系统设置”调整目录、保留份数和联网刷新。
+数据库默认保存在 `%LOCALAPPDATA%\FundManager\funds.sqlite3`。可用 `main.py --database 路径` 打开其他数据库。默认自动备份目录在数据库旁的 `backups` 文件夹。在“系统设置”点击“选择备份目录”，使用文件夹选择器更改备份位置。保留份数和联网刷新可在设置中调整。
 
 ## 使用
 

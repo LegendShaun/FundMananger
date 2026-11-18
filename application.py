@@ -16,6 +16,10 @@ def default_db():
     return root / "FundManager" / "funds.sqlite3"
 
 
+def backup_directory(database, settings):
+    return Path(settings.get("backup_dir") or Path(database).parent / "backups")
+
+
 class Application:
     def __init__(self, path):
         self.path = path

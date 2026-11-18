@@ -8,7 +8,7 @@ from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QListWidget, QMainWindow, QMessageBox,
                                QStackedWidget, QVBoxLayout, QWidget)
 
-from application import Application, default_db
+from application import Application, backup_directory, default_db
 from backup import Backups
 from dashboard import Dashboard
 from data_page import DataPage, SettingsPage
@@ -175,7 +175,7 @@ class Window(QMainWindow):
                 app.scheduler.run(end)
                 app.history.rebuild(end.isoformat())
                 if config.get("auto_backup", "1") == "1":
-                    folder = config.get("backup_dir") or Path(path).parent / "backups"
+                    folder = backup_directory(path, config)
                     try:
                         Backups(app).auto(folder, int(config.get("retain", "14")))
                     except (OSError, ValueError) as error:

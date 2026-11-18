@@ -2,6 +2,7 @@ from pathlib import Path
 
 from PySide6.QtWidgets import QFileDialog, QLabel, QTabWidget, QVBoxLayout, QWidget
 
+from application import backup_directory
 from backup import Backups
 from fund_page import toolbar
 from ui_common import attempt, button, confirmed, fields, iso, populate, table
@@ -46,23 +47,25 @@ class DataPage(QWidget):
 
     def transfer(self, suffix, restore):
         file_filter = ("Excel 工作簿 (*.xlsx)" if suffix == "xlsx" else "SQLite 数据库 (*.sqlite3)")
+        folder = backup_directory(self.app.path, self.app.settings())
+        browser_folder = folder if folder.is_dir() else Path(self.app.path).parent
         if restore:
             if self.busy():
                 self.status.setText("后台更新正在运行，请在刷新完成后恢复。")
                 return
-            name, _ = QFileDialog.getOpenFileName(self, "选择备份", "", file_filter)
+            name, _ = QFileDialog.getOpenFileName(self, "选择备份", str(browser_folder), file_filter)
             if not name or not confirmed(self, "恢复备份", "将用备份替换当前数据库，并先保留一份恢复前的副本。继续？"):
                 return
 
             def run():
                 from datetime import datetime
-                path = Path(self.app.path).parent / "backups"
-                self.backups.backup_sqlite(path / datetime.now().strftime("before-restore-%Y%m%d-%H%M%S-%f.sqlite3"))
+                self.backups.backup_sqlite(folder / datetime.now().strftime("before-restore-%Y%m%d-%H%M%S-%f.sqlite3"))
                 action = self.backups.restore_xlsx if suffix == "xlsx" else self.backups.restore_sqlite
                 action(name)
             attempt(self, run, self.on_change)
         else:
-            name, _ = QFileDialog.getSaveFileName(self, "保存备份", f"基金管理-{iso()}.{suffix}", file_filter)
+            name, _ = QFileDialog.getSaveFileName(
+                self, "保存备份", str(browser_folder / f"基金管理-{iso()}.{suffix}"), file_filter)
             if not name:
                 return
             if not name.lower().endswith("." + suffix):
@@ -90,7 +93,8 @@ class SettingsPage(QWidget):
         self.details = QLabel()
         self.details.setWordWrap(True)
         layout.addWidget(self.details)
-        layout.addLayout(toolbar(button("编辑数据源、刷新和备份设置", self.edit)))
+        layout.addLayout(toolbar(button("选择备份目录", self.choose_backup_directory),
+                                 button("编辑数据源、刷新和备份设置", self.edit)))
         layout.addStretch()
 
     def refresh(self):
@@ -101,9 +105,16 @@ class SettingsPage(QWidget):
             f"备用数据源  {config.get('backup_source') or ('天天基金净值走势' if config.get('primary', '1') == '1' else '未配置')}\n"
             f"启动并定时联网刷新  {'开启' if config.get('auto_refresh', '1') == '1' else '关闭'}\n"
             f"自动备份  {'开启' if config.get('auto_backup', '1') == '1' else '关闭'}\n"
-            f"备份目录  {config.get('backup_dir') or Path(self.app.path).parent / 'backups'}\n"
+            f"备份目录  {backup_directory(self.app.path, config)}\n"
             f"历史备份保留数  {config.get('retain', '14')}"
         )
+
+    def choose_backup_directory(self):
+        current = backup_directory(self.app.path, self.app.settings())
+        start = current if current.is_dir() else Path(self.app.path).parent
+        selected = QFileDialog.getExistingDirectory(self, "选择备份目录", str(start))
+        if selected:
+            attempt(self, lambda: self.app.set_settings({"backup_dir": str(Path(selected))}), self.on_change)
 
     def edit(self):
         config = self.app.settings()
@@ -117,7 +128,6 @@ class SettingsPage(QWidget):
             ("backup_source", "备用 JSON 地址（可留空）", config.get("backup_source", "")),
             ("auto_refresh", "启动及每 30 分钟刷新", toggle("auto_refresh")),
             ("auto_backup", "每日自动备份", toggle("auto_backup")),
-            ("backup_dir", "备份目录（留空为默认）", config.get("backup_dir", "")),
             ("retain", "保留备份数量", config.get("retain", "14")),
         ])
         if entry:
