@@ -27,9 +27,9 @@ def toolbar(*widgets):
 
 
 class FundPage(QStackedWidget):
-    def __init__(self, app, lookup, on_change):
+    def __init__(self, app, lookup, on_change, on_add):
         super().__init__()
-        self.app, self.lookup, self.on_change = app, lookup, on_change
+        self.app, self.lookup, self.on_change, self.on_add = app, lookup, on_change, on_add
         self.catalog_path = None if app.path == ":memory:" else Path(app.path).parent / CACHE_NAME
         self.catalog = self.catalog_form = self.catalog_worker = None
         self.catalog_fresh = False
@@ -129,7 +129,7 @@ class FundPage(QStackedWidget):
             allow_skip=True,
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.changed()
+            self.on_add()
         dialog.deleteLater()
 
     def edit(self):

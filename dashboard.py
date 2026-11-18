@@ -167,11 +167,17 @@ class Dashboard(QWidget):
                 value = None
             metric.setText(fmt(value, 4 if key in {"nav", "average", "shares"} else 2)
                            + ("%" if value is not None and key.endswith("_pct") else ""))
+        nav_hint = ""
+        if row.value is None:
+            nav_hint = " · 有持仓缺少净值，暂无法估值。可在数据管理刷新"
+        elif filters["fund"] is not None and row.nav is None:
+            nav_hint = " · 暂无净值，可在数据管理刷新"
         changes = self.app.history.changes(end, **filters)
         self.change.setText(f"{end}  净值变化 {fmt(changes['nav'], 4)} · 持仓收益变化 {fmt(changes['unrealized'])} · "
                             f"新增投入 {fmt(changes['invested'])} · 累计收益变化 {fmt(changes['investment_profit'])}"
                             + (f" · 最近净值 {row.nav_day}" if row.nav_day else "")
-                            + ("（该日尚无新净值）" if row.nav_day and row.nav_day < end else ""))
+                            + ("（该日尚无新净值）" if row.nav_day and row.nav_day < end else "")
+                            + nav_hint)
         lines = {
             "assets": [("持仓市值", "value"), ("累计投入", "invested")],
             "profit": [("持仓成本", "cost"), ("持仓收益", "unrealized")],

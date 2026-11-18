@@ -50,6 +50,7 @@ class Window(QMainWindow):
     def __init__(self, app, autostart=True):
         super().__init__()
         self.app, self.worker = app, None
+        self.refresh_after_add = False
         self.setWindowTitle("个人基金定投管理系统")
         self.resize(1230, 780)
         self.setMinimumSize(940, 620)
@@ -69,7 +70,7 @@ class Window(QMainWindow):
         self.stack = QStackedWidget()
         layout.addWidget(self.stack, 1)
         self.dashboard = Dashboard(app)
-        self.funds = FundPage(app, self.lookup, self.changed)
+        self.funds = FundPage(app, self.lookup, self.changed, self.fund_added)
         self.data = DataPage(app, self.changed, lambda: self.poll(forced=True), self.busy)
         self.settings = SettingsPage(app, self.changed)
         for page in (self.dashboard, self.funds, self.data, self.settings):
@@ -96,6 +97,19 @@ class Window(QMainWindow):
     def changed(self):
         attempt(self, lambda: self.app.scheduler.run(), self.refresh)
 
+    def fund_added(self):
+        self.changed()
+        self.refresh_new_quotes()
+
+    def refresh_new_quotes(self):
+        self.refresh_after_add = False
+        if self.app.settings().get("auto_refresh", "1") != "1":
+            return
+        if self.busy():
+            self.refresh_after_add = True
+        else:
+            self.poll()
+
     def start_work(self, task, callback):
         if self.busy():
             self.statusBar().showMessage("后台更新正在运行", 5000)
@@ -109,6 +123,8 @@ class Window(QMainWindow):
     def work_finished(self):
         worker, self.worker = self.worker, None
         worker.deleteLater()
+        if self.refresh_after_add:
+            QTimer.singleShot(0, self.refresh_new_quotes)
 
     def lookup(self, code, accept):
         config = self.app.settings()
