@@ -2,6 +2,7 @@ from pathlib import Path
 import os
 
 from dca import Plans
+from exchange_calendar import closed_for_fund
 from fund_store import Store
 from history import History
 from ledger import Ledger
@@ -26,8 +27,11 @@ class Application:
         self.ledger = Ledger(self.store)
         self.market = Market(self.ledger)
         self.history = History(self.ledger)
-        self.scheduler = Scheduler(self.simulation)
         self.store.db.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+        self.scheduler = Scheduler(self.simulation, self.is_closed)
+
+    def is_closed(self, code, day):
+        return closed_for_fund(self.store.db, code, day)
 
     def settings(self):
         return dict(self.store.db.execute("SELECT key,value FROM app_settings"))

@@ -47,7 +47,7 @@ class Simulation:
                     nav=COALESCE(excluded.nav,market_days.nav)
             """, (fund, day, subscription_open, str(nav) if nav is not None else None))
 
-    def check(self, plan, day, version):
+    def check(self, plan, day, version, *, known_closed=False):
         day = date.fromisoformat(day).isoformat()
         with self.store.write() as db:
             previous = db.execute("SELECT status FROM executions WHERE plan=? AND day=?",
@@ -70,7 +70,8 @@ class Simulation:
             """, (plan, day)).fetchone()
             status = "pending"
             fee = shares = nav = None
-            if not conflict and terms["subscription_open"] == 0:
+            if not conflict and (terms["subscription_open"] == 0
+                                 or (terms["subscription_open"] is None and known_closed)):
                 status = "failed"
             elif not conflict and terms["subscription_open"] == 1:
                 status = "waiting_nav"

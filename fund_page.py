@@ -159,7 +159,8 @@ class FundDetail(QWidget):
                                 "分红金额", "到账／再投资", "净值", "新增份额"])
         self.tab("分红明细", self.dividends)
         self.quotes = table(["日期", "单位净值", "申购状态", "净值来源", "状态来源", "公布时间", "最后更新", "状态"])
-        self.tab("历史净值", self.quotes, button("手动录入／修正", self.quote))
+        self.tab("历史净值", self.quotes, button("手动录入／修正", self.quote),
+                 button("交易日规则", self.calendar))
 
     def tab(self, label, grid, *actions):
         widget = QWidget()
@@ -191,8 +192,9 @@ class FundDetail(QWidget):
         upcoming = []
         if active and not fund["archived"]:
             start = today() + timedelta(days=1)
-            upcoming = [day.isoformat() for day, _ in self.app.scheduler.dates(
-                active["plan"], start, start + timedelta(days=100))][:5]
+            upcoming = [day.isoformat() + ("（休市）" if self.app.is_closed(self.code, day) else "")
+                        for day, _ in self.app.scheduler.dates(
+                            active["plan"], start, start + timedelta(days=100))][:5]
         self.preview.setText("未来计划日期 " + ("、".join(upcoming) if upcoming else "—"))
         records = self.db.execute("""
             SELECT e.*, o.plan overridden, o.failed, COALESCE(o.day,e.day) actual_day,
@@ -327,6 +329,17 @@ class FundDetail(QWidget):
                              f'到账 {fmt(part["proceeds"])} · 收益 {fmt(part["realized"])}'
                              for part in self.sales[sale])
             QMessageBox.information(self, "FIFO 赎回批次", text)
+
+    def calendar(self):
+        key = f"sse_calendar:{self.code}"
+        choices = {"按基金数据源或手工状态": "0", "按上交所休市规则补足休市日期": "1"}
+        if self.app.settings().get(key) == "1":
+            choices = dict(reversed(list(choices.items())))
+        entry = fields(self, "交易日规则", [
+            ("calendar", "仅为明确遵循上交所日历的基金启用", choices),
+        ])
+        if entry:
+            attempt(self, lambda: self.app.set_settings({key: entry["calendar"]}), self.changed)
 
     def quote(self):
         day = selected(self.quotes) or iso()

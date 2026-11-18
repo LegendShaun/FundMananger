@@ -14,9 +14,10 @@ def local_day(timestamp):
 
 
 class Scheduler:
-    def __init__(self, simulation):
+    def __init__(self, simulation, is_closed=None):
         self.simulation = simulation
         self.db = simulation.store.db
+        self.is_closed = is_closed or (lambda code, day: False)
 
     def dates(self, plan, start, end):
         versions = self.db.execute("SELECT * FROM plan_versions WHERE plan=? ORDER BY version",
@@ -59,8 +60,10 @@ class Scheduler:
                 continue
             for day, version in self.dates(plan_id, local_day(plan["created"]), through):
                 if day not in previous:
-                    statuses[(plan_id, day)] = self.simulation.check(plan_id, day.isoformat(), version)
+                    statuses[(plan_id, day)] = self.simulation.check(
+                        plan_id, day.isoformat(), version, known_closed=self.is_closed(plan["fund"], day))
             for day, status in previous.items():
                 if status in {"pending", "waiting_nav"}:
-                    statuses[(plan_id, day)] = self.simulation.check(plan_id, day.isoformat(), plan["latest"])
+                    statuses[(plan_id, day)] = self.simulation.check(
+                        plan_id, day.isoformat(), plan["latest"], known_closed=self.is_closed(plan["fund"], day))
         return statuses
