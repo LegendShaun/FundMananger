@@ -1,5 +1,5 @@
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 import sqlite3
 
@@ -66,19 +66,31 @@ class Store:
     def archive(self, code, archived=True):
         with self.write() as db:
             db.execute("UPDATE funds SET archived=? WHERE code=?", (int(archived), code))
+            if archived and db.execute("SELECT 1 FROM sqlite_master WHERE name='plan_events'").fetchone():
+                plans = db.execute("SELECT id FROM plans WHERE fund=? AND state='running'", (code,)).fetchall()
+                for plan in plans:
+                    db.execute("UPDATE plans SET state='paused' WHERE id=?", (plan["id"],))
+                    db.execute("INSERT INTO plan_events(plan,effective,state) VALUES (?,?,'paused')",
+                               (plan["id"], datetime.now(timezone.utc).isoformat()))
 
     def move(self, code, offset):
         with self.write() as db:
             fund = db.execute("SELECT * FROM funds WHERE code=?", (code,)).fetchone()
-            codes = [row["code"] for row in self.funds(bool(fund["archived"]))]
-            index = codes.index(code)
+            rows = self.funds(bool(fund["archived"]))
+            index = next(i for i, row in enumerate(rows) if row["code"] == code)
             target = index + offset
-            if 0 <= target < len(codes):
-                codes[index], codes[target] = codes[target], codes[index]
-                db.executemany("UPDATE funds SET position=? WHERE code=?", enumerate(codes, 1))
+            if 0 <= target < len(rows):
+                ordered = db.execute("SELECT code FROM funds ORDER BY position,code").fetchall()
+                all_codes = [row["code"] for row in ordered]
+                first, second = all_codes.index(code), all_codes.index(rows[target]["code"])
+                all_codes[first], all_codes[second] = all_codes[second], all_codes[first]
+                db.executemany("UPDATE funds SET position=? WHERE code=?", enumerate(all_codes, 1))
 
     def delete(self, code):
         with self.write() as db:
             if db.execute("SELECT 1 FROM initial_holdings WHERE fund=?", (code,)).fetchone():
                 raise ValueError("Archive funds with holding history")
-            db.execute("DELETE FROM funds WHERE code=?", (code,))
+            try:
+                db.execute("DELETE FROM funds WHERE code=?", (code,))
+            except sqlite3.IntegrityError as error:
+                raise ValueError("已有计划、交易或净值历史，请归档基金") from error

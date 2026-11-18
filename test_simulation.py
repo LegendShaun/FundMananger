@@ -11,6 +11,9 @@ class SimulationTests(unittest.TestCase):
         fee, shares = subscription("100.15", "1.5", "1", "2")
         self.assertEqual((fee, shares), (Decimal("0.15"), Decimal("50")))
 
+    def test_fixed_fee(self):
+        self.assertEqual(subscription("100", "1.5", "1", "2", "2"), (Decimal(2), Decimal(49)))
+
     def test_wait_for_data_and_retry_idempotently(self):
         store = Store(":memory:")
         self.addCleanup(store.db.close)

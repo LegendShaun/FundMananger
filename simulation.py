@@ -1,13 +1,16 @@
 from datetime import date
-from decimal import Decimal
-
 from fund_store import decimal
 
 
-def subscription(amount, rate, discount, nav):
+def subscription(amount, rate, discount, nav, fixed_fee=None):
     amount, rate, discount, nav = map(decimal, (amount, rate, discount, nav))
     if amount <= 0 or nav <= 0 or rate > 100 or discount > 10:
         raise ValueError("Invalid subscription input")
+    if fixed_fee is not None:
+        fee = decimal(fixed_fee)
+        if fee >= amount:
+            raise ValueError("Fixed subscription fee must be smaller than amount")
+        return fee, (amount - fee) / nav
     net = amount / (1 + rate * discount / 1000)
     return amount - net, net / nav
 
@@ -59,20 +62,30 @@ class Simulation:
             """, (day, plan, version)).fetchone()
             if terms is None:
                 raise ValueError("Unknown plan version")
+            conflict_table = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='quote_conflicts'").fetchone()
+            conflict = conflict_table and db.execute("""
+                SELECT 1 FROM quote_conflicts c JOIN plans p ON p.fund=c.fund
+                WHERE p.id=? AND c.day=?
+            """, (plan, day)).fetchone()
             status = "pending"
             fee = shares = nav = None
-            if terms["subscription_open"] == 0:
+            if not conflict and terms["subscription_open"] == 0:
                 status = "failed"
-            elif terms["subscription_open"] == 1:
+            elif not conflict and terms["subscription_open"] == 1:
                 status = "waiting_nav"
                 if terms["nav"] is not None:
                     nav = terms["nav"]
-                    fee, shares = subscription(terms["amount"], terms["rate"], terms["discount"], nav)
+                    fee, shares = subscription(terms["amount"], terms["rate"], terms["discount"],
+                                               nav, terms["fixed_fee"])
                     status = "filled"
             db.execute("""
                 INSERT INTO executions VALUES (?,?,?,?,?,?,?) ON CONFLICT(plan,day) DO UPDATE SET
                     version=excluded.version,status=excluded.status,nav=excluded.nav,
                     fee=excluded.fee,shares=excluded.shares
+                WHERE executions.version IS NOT excluded.version OR executions.status IS NOT excluded.status
+                   OR executions.nav IS NOT excluded.nav OR executions.fee IS NOT excluded.fee
+                   OR executions.shares IS NOT excluded.shares
             """, (plan, day, version, status, nav,
                   str(fee) if fee is not None else None, str(shares) if shares is not None else None))
             return status

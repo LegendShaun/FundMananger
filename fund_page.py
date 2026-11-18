@@ -142,7 +142,7 @@ class FundDetail(QWidget):
         self.tabs.addTab(self.overview, "整体持仓与图表")
         self.positions = table(["平台", "来源", "申请日期", "确认日期", "剩余份额", "剩余成本"])
         self.tab("平台持仓批次", self.positions, button("添加平台初始持仓", self.initial))
-        self.plans = table(["编号", "版本", "状态", "平台", "金额", "频率", "原费率", "折扣", "生效时间"])
+        self.plans = table(["编号", "版本", "状态", "平台", "金额", "频率", "原费率", "折扣", "固定费", "生效时间"])
         self.preview = QLabel()
         self.preview.setWordWrap(True)
         plan = self.tab("定投计划", self.plans, button("新建／编辑计划", self.plan),
@@ -182,7 +182,7 @@ class FundDetail(QWidget):
         """, (self.code,)).fetchall()
         populate(self.plans, [(row["plan"], row["version"], STATE[row["state"]], row["platform"], row["amount"],
                               next(label for label, key in FREQUENCIES.items() if key == row["frequency"]),
-                              row["rate"] + "%", row["discount"] + " 折", row["effective"])
+                              row["rate"] + "%", row["discount"] + " 折", row["fixed_fee"], row["effective"])
                              for row in versions], [row["plan"] for row in versions])
         active = next((row for row in versions if row["state"] == "running"), None)
         upcoming = []
@@ -251,6 +251,7 @@ class FundDetail(QWidget):
             ("frequency", "频率", options), ("day", "每周星期（1–7）或每月日期（1–31）", values.get("day", 1)),
             ("month_end", "当月没有指定日期", month_end), ("rate", "原始申购费率（%）", values.get("rate", "0")),
             ("discount", "申购折扣（折；10 为原价）", values.get("discount", "10")),
+            ("fixed_fee", "固定申购费（留空使用外扣法）", values.get("fixed_fee")),
         ])
         if entry:
             attempt(self, lambda: self.app.plans.save(self.code, plan=plan_id, **entry), self.changed)

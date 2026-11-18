@@ -161,6 +161,7 @@ class Market:
                 status_source, status = statuses[0] if statuses else (None, None)
                 self.save(db, code, day, nav.nav if nav else None, status.open if status else None,
                           nav_source, status_source, nav.published if nav else None)
+                db.execute("DELETE FROM quote_conflicts WHERE fund=? AND day=?", (code, day))
         return errors
 
     @staticmethod
@@ -185,6 +186,8 @@ class Market:
         db.execute("""
             INSERT INTO market_days VALUES (?,?,?,?) ON CONFLICT(fund,day) DO UPDATE
             SET nav=excluded.nav,subscription_open=excluded.subscription_open
+            WHERE market_days.nav IS NOT excluded.nav
+               OR market_days.subscription_open IS NOT excluded.subscription_open
         """, (code, day, opened, nav))
         db.execute("""
             INSERT INTO quote_sources VALUES (?,?,?,?,?,?) ON CONFLICT(fund,day) DO UPDATE SET
@@ -205,7 +208,7 @@ class Market:
                       "手动" if opened is not None else None, None)
             if quote.nav is not None:
                 fills = db.execute("""
-                    SELECT e.*,v.amount,v.rate,v.discount FROM executions e
+                    SELECT e.*,v.amount,v.rate,v.discount,v.fixed_fee FROM executions e
                     JOIN plans p ON p.id=e.plan
                     JOIN plan_versions v ON v.plan=e.plan AND v.version=e.version
                     WHERE p.fund=? AND e.day=? AND e.status='filled'
@@ -213,7 +216,8 @@ class Market:
                 for fill in fills:
                     if Decimal(fill["nav"]) == Decimal(quote.nav):
                         continue
-                    fee, shares = subscription(fill["amount"], fill["rate"], fill["discount"], quote.nav)
+                    fee, shares = subscription(fill["amount"], fill["rate"], fill["discount"],
+                                               quote.nav, fill["fixed_fee"])
                     db.execute("UPDATE executions SET nav=?,fee=?,shares=? WHERE plan=? AND day=?",
                                (quote.nav, str(fee), str(shares), fill["plan"], fill["day"]))
                     self.ledger.audit(db, "simulation_nav", f'{fill["plan"]}/{fill["day"]}', dict(fill),

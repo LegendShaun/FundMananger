@@ -36,6 +36,10 @@ class Plans:
                 effective TEXT NOT NULL, state TEXT NOT NULL
             );
         """)
+        columns = {row[1] for row in store.db.execute("PRAGMA table_info(plan_versions)")}
+        with store.write() as db:
+            if "fixed_fee" not in columns:
+                db.execute("ALTER TABLE plan_versions ADD COLUMN fixed_fee TEXT")
 
     def save(self, fund, *, plan=None, **changes):
         now = datetime.now(timezone.utc).isoformat()
@@ -44,7 +48,8 @@ class Plans:
                 SELECT v.* FROM plan_versions v JOIN plans p ON p.id=v.plan
                 WHERE p.fund=? AND (? IS NULL OR p.id=?) ORDER BY p.id DESC,v.version DESC LIMIT 1
             """, (fund, plan, plan)).fetchone()
-            options = dict(platform="", amount=0, frequency="daily", day=1, rate=0, discount=10, month_end=True)
+            options = dict(platform="", amount=0, frequency="daily", day=1, rate=0, discount=10,
+                           month_end=True, fixed_fee=None)
             if previous:
                 options.update({key: previous[key] for key in options})
             if changes.keys() - options.keys():
@@ -52,8 +57,10 @@ class Plans:
             options.update(changes)
             platform = options["platform"].strip()
             amount, rate, discount = (decimal(options[key]) for key in ("amount", "rate", "discount"))
+            fixed = decimal(options["fixed_fee"]) if options["fixed_fee"] not in (None, "") else None
             frequency, day = options["frequency"], int(options["day"])
             if (not platform or amount <= 0 or rate > 100 or discount > 10
+                    or (fixed is not None and fixed >= amount)
                     or frequency not in {"daily", "weekly", "monthly"}
                     or not 1 <= day <= (7 if frequency == "weekly" else 31)):
                 raise ValueError("Invalid plan parameters")
@@ -72,9 +79,11 @@ class Plans:
                     raise ValueError("Select an active plan")
                 version = previous["version"] + 1
             db.execute("INSERT OR IGNORE INTO platforms VALUES (?)", (platform,))
-            db.execute("INSERT INTO plan_versions VALUES (?,?,?,?,?,?,?,?,?,?)",
-                       (plan, version, now, platform, str(amount), frequency, day, str(rate),
-                        str(discount), int(bool(options["month_end"]))))
+            db.execute("""
+                INSERT INTO plan_versions(plan,version,effective,platform,amount,frequency,day,rate,
+                                          discount,month_end,fixed_fee) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+            """, (plan, version, now, platform, str(amount), frequency, day, str(rate),
+                  str(discount), int(bool(options["month_end"])), str(fixed) if fixed is not None else None))
             return plan
 
     def change_state(self, plan, state):
