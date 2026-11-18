@@ -11,20 +11,34 @@ def decimal(value, minimum=0):
     return result
 
 
+def holding_amounts(shares, cost, unit_cost):
+    try:
+        values = tuple(None if value in ("", None) else decimal(value)
+                       for value in (shares, cost, unit_cost))
+    except (ValueError, DecimalException) as error:
+        raise ValueError("请填写有效的持有份额、持仓成本和持仓单价") from error
+    if values.count(None) > 1:
+        raise ValueError("持有份额、持仓成本、持仓单价至少填写两项")
+    if 0 in values:
+        raise ValueError("持有份额、持仓成本和持仓单价必须大于零")
+    shares, cost, unit_cost = values
+    if shares is None:
+        shares = cost / unit_cost
+    elif cost is None:
+        cost = shares * unit_cost
+    elif unit_cost is None:
+        unit_cost = cost / shares
+    elif abs(unit_cost - cost / shares) > Decimal("0.0001"):
+        raise ValueError("持仓单价与持有份额、持仓成本不一致")
+    return shares, cost, unit_cost
+
+
 def initial_values(holding):
-    platform, day, shares, cost, average = holding
+    platform, day, shares, cost, unit_cost = holding
     platform = platform.strip()
     if not platform:
         raise ValueError("请选择或输入销售平台")
-    try:
-        shares, cost = decimal(shares), decimal(cost)
-        average = decimal(average) if average not in ("", None) else None
-    except (ValueError, DecimalException) as error:
-        raise ValueError("请填写有效的持有份额、持仓成本和平均成本") from error
-    if shares <= 0 or cost <= 0:
-        raise ValueError("持有份额和持仓成本必须大于零")
-    if average is not None and abs(average - cost / shares) > Decimal("0.0001"):
-        raise ValueError("平均成本与持有份额、持仓成本不一致")
+    shares, cost, _ = holding_amounts(shares, cost, unit_cost)
     return platform, date.fromisoformat(day).isoformat(), str(shares), str(cost)
 
 
