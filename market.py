@@ -1,0 +1,240 @@
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, DecimalException
+import json
+import re
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request, urlopen
+
+from fund_store import decimal
+from ledger import day_string
+from scheduler import CHINA, today
+from simulation import subscription
+
+MAX_RESPONSE = 8_000_000
+
+
+@dataclass(frozen=True)
+class Quote:
+    code: str
+    day: str
+    nav: str | None = None
+    open: bool | None = None
+    published: str | None = None
+
+
+@dataclass
+class Feed:
+    name: str
+    quotes: list
+    name_of_fund: str = ""
+    kind: str = ""
+
+
+def download(url, timeout=8):
+    if urlsplit(url).scheme not in {"http", "https"}:
+        raise ValueError("数据源必须为 HTTP 或 HTTPS")
+    request = Request(url, headers={"User-Agent": "Mozilla/5.0",
+                                    "Referer": "https://fundf10.eastmoney.com/"})
+    with urlopen(request, timeout=timeout) as response:
+        data = response.read(MAX_RESPONSE + 1)
+    if len(data) > MAX_RESPONSE:
+        raise ValueError("数据源响应过大")
+    return data.decode("utf-8-sig")
+
+
+class Eastmoney:
+    name = "天天基金历史净值"
+    source = "https://api.fund.eastmoney.com/f10/lsjz"
+
+    def profile(self, code):
+        if not re.fullmatch(r"[0-9]{6}", code):
+            raise ValueError("请输入六位基金代码")
+        text = download(f"https://fund.eastmoney.com/pingzhongdata/{code}.js")
+        fields = dict(re.findall(r'\b(fS_code|fS_name)\s*=\s*("(?:[^"\\]|\\.)*")', text))
+        if json.loads(fields.get("fS_code", '""')) != code:
+            raise ValueError("档案基金代码不符")
+        return json.loads(fields["fS_name"]), ""
+
+    def fetch(self, code, start, end):
+        page = 1
+        quotes = []
+        while True:
+            params = urlencode(dict(fundCode=code, startDate=start, endDate=end, pageSize=100, pageIndex=page))
+            payload = json.loads(download(f"{self.source}?{params}"))
+            data = payload.get("Data")
+            if payload.get("ErrCode") != 0 or not isinstance(data, dict):
+                raise ValueError("历史净值接口暂不可用")
+            for row in data["LSJZList"]:
+                status = {"开放申购": True, "暂停申购": False, "封闭期": False,
+                          "不开放申购": False, "暂停开放": False}.get(row.get("SGZT"))
+                nav = row.get("DWJZ")
+                if data.get("SYType") == "1" or row.get("NAVTYPE") in ("2", 2):
+                    nav = None
+                if nav not in (None, "", "--") or status is not None:
+                    quotes.append(Quote(code, row["FSRQ"], nav if nav not in ("", "--") else None, status))
+            if page * 100 >= int(payload["TotalCount"]):
+                return Feed(self.name, quotes)
+            if page >= 250:
+                raise ValueError("净值数据分页超限")
+            page += 1
+
+
+class JsonSource:
+    def __init__(self, endpoint):
+        self.endpoint = endpoint
+        self.name = "备用 JSON"
+
+    def fetch(self, code, start, end):
+        separator = "&" if "?" in self.endpoint else "?"
+        query = urlencode(dict(code=code, start=start, end=end))
+        data = json.loads(download(self.endpoint + separator + query), parse_float=str)
+        if data["code"] != code:
+            raise ValueError("返回基金代码不符")
+        quotes = [Quote(code, row["day"], row.get("nav"), row.get("open"), row.get("published"))
+                  for row in data["quotes"]]
+        return Feed(self.name, quotes, data.get("name", ""), data.get("kind", ""))
+
+
+class Market:
+    def __init__(self, ledger):
+        self.ledger = ledger
+        self.store = ledger.store
+        self.store.db.executescript("""
+            CREATE TABLE IF NOT EXISTS quote_sources (
+                fund TEXT NOT NULL, day TEXT NOT NULL, nav_source TEXT, status_source TEXT,
+                published TEXT, updated TEXT NOT NULL, PRIMARY KEY(fund,day),
+                FOREIGN KEY(fund,day) REFERENCES market_days(fund,day)
+            );
+            CREATE TABLE IF NOT EXISTS quote_conflicts (
+                fund TEXT NOT NULL REFERENCES funds(code), day TEXT NOT NULL,
+                detail TEXT NOT NULL, detected TEXT NOT NULL, PRIMARY KEY(fund,day)
+            );
+        """)
+
+    @staticmethod
+    def validated(feed, code, start, end):
+        records = {}
+        for item in feed.quotes:
+            day = day_string(item.day)
+            if item.code != code or not start <= day <= end or day in records:
+                raise ValueError("基金代码、日期范围或重复净值校验失败")
+            nav = decimal(item.nav) if item.nav is not None else None
+            if nav == 0 or (item.open is not None and type(item.open) is not bool):
+                raise ValueError("无效的单位净值或申购状态")
+            if item.published:
+                published = datetime.fromisoformat(item.published)
+                if (published.tzinfo is None or published > datetime.now(timezone.utc)
+                        or published.astimezone(CHINA).date().isoformat() < day):
+                    raise ValueError("净值公布时间与净值日期不相符")
+            records[day] = Quote(code, day, str(nav) if nav is not None else None, item.open, item.published)
+        return records
+
+    def refresh(self, code, start, end, sources):
+        errors, feeds = [], []
+        for source in sources:
+            try:
+                feed = source.fetch(code, start, end)
+                feeds.append((feed.name, self.validated(feed, code, start, end)))
+            except (OSError, ValueError, TypeError, AttributeError, KeyError, DecimalException) as error:
+                errors.append(f"{source.name}: {error}")
+        with self.store.write() as db:
+            for day in sorted({day for _, records in feeds for day in records}):
+                observations = [(name, records[day]) for name, records in feeds if day in records]
+                navs = [(name, item) for name, item in observations if item.nav is not None]
+                statuses = [(name, item) for name, item in observations if item.open is not None]
+                old = self.metadata(db, code, day)
+                conflict = (len({Decimal(item.nav) for _, item in navs}) > 1
+                            or len({item.open for _, item in statuses}) > 1
+                            or bool(old and old["nav"] is not None and old["nav_source"] != "手动"
+                                    and any(Decimal(item.nav) != Decimal(old["nav"]) for _, item in navs))
+                            or bool(old and old["subscription_open"] is not None and old["status_source"] != "手动"
+                                    and any(item.open != bool(old["subscription_open"]) for _, item in statuses)))
+                if conflict:
+                    detail = json.dumps([(name, item.nav, item.open) for name, item in observations],
+                                        ensure_ascii=False)
+                    db.execute("INSERT OR REPLACE INTO quote_conflicts VALUES (?,?,?,?)",
+                               (code, day, detail, self.now()))
+                    errors.append(f"{code} / {day} 数据来源不一致")
+                    continue
+                nav_source, nav = navs[0] if navs else (None, None)
+                status_source, status = statuses[0] if statuses else (None, None)
+                self.save(db, code, day, nav.nav if nav else None, status.open if status else None,
+                          nav_source, status_source, nav.published if nav else None)
+        return errors
+
+    @staticmethod
+    def now():
+        return datetime.now(timezone.utc).isoformat()
+
+    @staticmethod
+    def metadata(db, code, day):
+        return db.execute("""
+            SELECT m.*,s.nav_source,s.status_source,s.updated,s.published
+            FROM market_days m LEFT JOIN quote_sources s USING(fund,day)
+            WHERE m.fund=? AND m.day=?
+        """, (code, day)).fetchone()
+
+    def save(self, db, code, day, nav, opened, nav_source, status_source, published):
+        previous = self.metadata(db, code, day)
+        if previous:
+            if nav is None or (previous["nav_source"] == "手动" and nav_source != "手动"):
+                nav, nav_source, published = previous["nav"], previous["nav_source"], previous["published"]
+            if opened is None or (previous["status_source"] == "手动" and status_source != "手动"):
+                opened, status_source = previous["subscription_open"], previous["status_source"]
+        db.execute("""
+            INSERT INTO market_days VALUES (?,?,?,?) ON CONFLICT(fund,day) DO UPDATE
+            SET nav=excluded.nav,subscription_open=excluded.subscription_open
+        """, (code, day, opened, nav))
+        db.execute("""
+            INSERT INTO quote_sources VALUES (?,?,?,?,?,?) ON CONFLICT(fund,day) DO UPDATE SET
+            nav_source=excluded.nav_source,status_source=excluded.status_source,
+            published=excluded.published,updated=excluded.updated
+        """, (code, day, nav_source, status_source, published, self.now()))
+
+    def manual(self, code, day, *, nav=None, opened=None):
+        today_string = today().isoformat()
+        quote = self.validated(Feed("手动", [Quote(code, day_string(day), nav, opened)]),
+                               code, "0001-01-01", today_string)[day_string(day)]
+        if nav is None and opened is None:
+            raise ValueError("请输入单位净值或申购状态")
+        with self.store.write() as db:
+            old = self.metadata(db, code, quote.day)
+            self.save(db, code, quote.day, quote.nav, quote.open,
+                      "手动" if nav is not None else None,
+                      "手动" if opened is not None else None, None)
+            if quote.nav is not None:
+                fills = db.execute("""
+                    SELECT e.*,v.amount,v.rate,v.discount FROM executions e
+                    JOIN plans p ON p.id=e.plan
+                    JOIN plan_versions v ON v.plan=e.plan AND v.version=e.version
+                    WHERE p.fund=? AND e.day=? AND e.status='filled'
+                """, (code, quote.day)).fetchall()
+                for fill in fills:
+                    if Decimal(fill["nav"]) == Decimal(quote.nav):
+                        continue
+                    fee, shares = subscription(fill["amount"], fill["rate"], fill["discount"], quote.nav)
+                    db.execute("UPDATE executions SET nav=?,fee=?,shares=? WHERE plan=? AND day=?",
+                               (quote.nav, str(fee), str(shares), fill["plan"], fill["day"]))
+                    self.ledger.audit(db, "simulation_nav", f'{fill["plan"]}/{fill["day"]}', dict(fill),
+                                      dict(nav=quote.nav, fee=str(fee), shares=str(shares)))
+            self.ledger.replay(fund=code)
+            db.execute("DELETE FROM quote_conflicts WHERE fund=? AND day=?", (code, quote.day))
+            self.ledger.audit(db, "nav", f"{code}/{quote.day}", dict(old) if old else None,
+                              dict(self.metadata(db, code, quote.day)))
+
+    def update_all(self, sources, end=None):
+        end = end or today()
+        cutoff = (end - timedelta(days=30)).isoformat()
+        errors = []
+        for (code,) in self.store.db.execute("SELECT code FROM funds ORDER BY position").fetchall():
+            starts = self.store.db.execute("""
+                SELECT MIN(day) FROM (
+                    SELECT day FROM initial_holdings WHERE fund=?
+                    UNION ALL SELECT day FROM transactions WHERE fund=?
+                    UNION ALL SELECT substr(created,1,10) FROM plans WHERE fund=?
+                    UNION ALL SELECT day FROM market_days WHERE fund=?
+                )
+            """, (code, code, code, code)).fetchone()
+            errors.extend(self.refresh(code, min(starts[0] or cutoff, cutoff), end.isoformat(), sources))
+        return errors
