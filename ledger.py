@@ -1,0 +1,238 @@
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from decimal import Decimal
+import json
+
+from fund_store import decimal
+
+ZERO = Decimal(0)
+
+
+def day_string(value):
+    return date.fromisoformat(str(value)).isoformat()
+
+
+@dataclass
+class Lot:
+    source: str
+    day: str
+    confirmed: str
+    shares: Decimal
+    cost: Decimal
+
+
+@dataclass
+class Account:
+    lots: list
+    invested: Decimal = ZERO
+    proceeds: Decimal = ZERO
+    dividends: Decimal = ZERO
+    realized: Decimal = ZERO
+
+    @property
+    def shares(self):
+        return sum((lot.shares for lot in self.lots), ZERO)
+
+    @property
+    def cost(self):
+        return sum((lot.cost for lot in self.lots), ZERO)
+
+
+class Ledger:
+    def __init__(self, store):
+        self.store = store
+        store.db.executescript("""
+            CREATE TABLE IF NOT EXISTS fee_schedules (
+                id INTEGER PRIMARY KEY, fund TEXT NOT NULL REFERENCES funds(code),
+                basis TEXT NOT NULL CHECK(basis IN ('request','confirmation')),
+                tiers TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS transactions (
+                id INTEGER PRIMARY KEY, fund TEXT NOT NULL REFERENCES funds(code),
+                platform TEXT NOT NULL REFERENCES platforms(name),
+                kind TEXT NOT NULL CHECK(kind IN ('buy','sell','cash','reinvest')),
+                day TEXT NOT NULL, confirmed TEXT NOT NULL, amount TEXT,
+                nav TEXT, shares TEXT, fee TEXT, record_day TEXT, ex_day TEXT,
+                schedule INTEGER REFERENCES fee_schedules(id)
+            );
+            CREATE INDEX IF NOT EXISTS transaction_replay
+                ON transactions(fund, platform, confirmed, id);
+            CREATE TABLE IF NOT EXISTS execution_overrides (
+                plan INTEGER NOT NULL, execution_day TEXT NOT NULL,
+                platform TEXT NOT NULL REFERENCES platforms(name),
+                day TEXT NOT NULL, amount TEXT NOT NULL, nav TEXT NOT NULL,
+                shares TEXT NOT NULL, fee TEXT NOT NULL, failed INTEGER NOT NULL,
+                PRIMARY KEY(plan, execution_day),
+                FOREIGN KEY(plan, execution_day) REFERENCES executions(plan, day)
+            );
+            CREATE TABLE IF NOT EXISTS corrections (
+                id INTEGER PRIMARY KEY, subject TEXT NOT NULL, target TEXT NOT NULL,
+                changed TEXT NOT NULL, previous TEXT NOT NULL, replacement TEXT NOT NULL
+            );
+        """)
+
+    @staticmethod
+    def audit(db, subject, target, before, after):
+        db.execute("INSERT INTO corrections(subject,target,changed,previous,replacement) VALUES (?,?,?,?,?)",
+                   (subject, target, datetime.now(timezone.utc).isoformat(),
+                    json.dumps(before, ensure_ascii=False), json.dumps(after, ensure_ascii=False)))
+
+    def redemption_rules(self, fund, tiers, basis="request"):
+        levels = [(int(days), decimal(rate)) for days, rate in tiers]
+        if (not levels or levels[0][0] != 0
+                or any(rate > 100 for _, rate in levels)
+                or any(a[0] >= b[0] for a, b in zip(levels, levels[1:]))
+                or basis not in {"request", "confirmation"}):
+            raise ValueError("费率必须从 0 天开始，按天数递增，百分比在 0 至 100 之间")
+        with self.store.write() as db:
+            return db.execute("INSERT INTO fee_schedules(fund,basis,tiers) VALUES (?,?,?)",
+                              (fund, basis, json.dumps([(days, str(rate)) for days, rate in levels]))).lastrowid
+
+    def record(self, fund, platform, kind, day, *, confirmed=None, amount=None, nav=None,
+               shares=None, fee=None, record_day=None, ex_day=None):
+        day, confirmed = day_string(day), day_string(confirmed or day)
+        platform = platform.strip()
+        if not platform or confirmed < day or kind not in {"buy", "sell", "cash", "reinvest"}:
+            raise ValueError("请检查平台、交易类型和日期")
+        amount, nav, shares, fee = (decimal(value) if value not in (None, "") else None
+                                    for value in (amount, nav, shares, fee))
+        if kind in {"buy", "cash", "reinvest"} and not amount:
+            raise ValueError("请输入正数金额")
+        if kind != "cash" and not nav:
+            raise ValueError("请输入正数净值")
+        if kind == "sell" and not shares:
+            raise ValueError("请输入赎回份额")
+        if kind == "buy":
+            fee = fee or ZERO
+            if fee >= amount:
+                raise ValueError("申购费必须小于投入金额")
+            shares = shares or (amount - fee) / nav
+        if kind in {"cash", "reinvest"}:
+            record_day, ex_day = day_string(record_day or day), day_string(ex_day or day)
+            if not record_day <= ex_day <= confirmed:
+                raise ValueError("请检查权益登记日、除息日和确认日")
+        if kind == "reinvest":
+            shares = shares or amount / nav
+        values = tuple(str(value) if value is not None else None for value in (amount, nav, shares, fee))
+        with self.store.write() as db:
+            db.execute("INSERT OR IGNORE INTO platforms VALUES (?)", (platform,))
+            rule = db.execute("SELECT id FROM fee_schedules WHERE fund=? ORDER BY id DESC LIMIT 1",
+                              (fund,)).fetchone() if kind == "sell" else None
+            if kind == "sell" and rule is None and fee is None:
+                raise ValueError("请配置赎回费率，或填写实际赎回费（含 0）")
+            transaction = db.execute("""
+                INSERT INTO transactions(fund,platform,kind,day,confirmed,amount,nav,shares,fee,
+                                         record_day,ex_day,schedule)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+            """, (fund, platform, kind, day, confirmed, *values, record_day, ex_day,
+                  rule["id"] if rule else None)).lastrowid
+            self.replay(fund=fund, platform=platform)
+            return transaction
+
+    def correct_execution(self, plan, execution_day, *, platform, day, amount, nav, shares, fee, failed):
+        execution_day, day = day_string(execution_day), day_string(day)
+        amount, nav, shares, fee = map(decimal, (amount, nav, shares, fee))
+        platform = platform.strip()
+        if not platform or not amount or not nav or not shares or fee >= amount:
+            raise ValueError("请检查模拟成交修正输入")
+        with self.store.write() as db:
+            original = db.execute("""
+                SELECT e.*, p.fund, v.platform, v.amount FROM executions e
+                JOIN plans p ON p.id=e.plan JOIN plan_versions v ON v.plan=e.plan AND v.version=e.version
+                WHERE e.plan=? AND e.day=? AND e.status='filled'
+            """, (plan, execution_day)).fetchone()
+            if original is None:
+                raise ValueError("请选择已模拟成交的记录")
+            previous = db.execute("SELECT * FROM execution_overrides WHERE plan=? AND execution_day=?",
+                                  (plan, execution_day)).fetchone()
+            db.execute("INSERT OR IGNORE INTO platforms VALUES (?)", (platform,))
+            replacement = dict(plan=plan, execution_day=execution_day, platform=platform, day=day,
+                               amount=str(amount), nav=str(nav), shares=str(shares), fee=str(fee),
+                               failed=int(bool(failed)))
+            db.execute("""
+                INSERT INTO execution_overrides VALUES (:plan,:execution_day,:platform,:day,
+                                                        :amount,:nav,:shares,:fee,:failed)
+                ON CONFLICT(plan,execution_day) DO UPDATE SET platform=excluded.platform,day=excluded.day,
+                    amount=excluded.amount,nav=excluded.nav,shares=excluded.shares,
+                    fee=excluded.fee,failed=excluded.failed
+            """, replacement)
+            self.replay(fund=original["fund"])
+            self.audit(db, "simulation", f"{plan}/{execution_day}", dict(previous or original), replacement)
+
+    def events(self, *, fund=None, platform=None, through="9999-12-31"):
+        return self.store.db.execute("""
+            WITH events AS (
+                SELECT fund,platform,'initial' kind,day,day confirmed,cost amount,
+                       NULL nav,shares,NULL fee,NULL schedule,0 ordinal,'initial' source
+                FROM initial_holdings
+                UNION ALL
+                SELECT p.fund,COALESCE(o.platform,v.platform),'buy',COALESCE(o.day,e.day),
+                       COALESCE(o.day,e.day),COALESCE(o.amount,v.amount),COALESCE(o.nav,e.nav),
+                       COALESCE(o.shares,e.shares),COALESCE(o.fee,e.fee),NULL,e.plan,
+                       'simulation/'||e.plan||'/'||e.day
+                FROM executions e JOIN plans p ON p.id=e.plan
+                JOIN plan_versions v ON v.plan=e.plan AND v.version=e.version
+                LEFT JOIN execution_overrides o ON o.plan=e.plan AND o.execution_day=e.day
+                WHERE e.status='filled' AND COALESCE(o.failed,0)=0
+                UNION ALL
+                SELECT fund,platform,kind,day,confirmed,amount,nav,shares,fee,schedule,id,
+                       'transaction/'||id FROM transactions
+            )
+            SELECT * FROM events WHERE confirmed<=? AND (? IS NULL OR fund=?) AND (? IS NULL OR platform=?)
+            ORDER BY confirmed, CASE WHEN kind='initial' THEN 0 ELSE 1 END, day, ordinal, source
+        """, (through, fund, fund, platform, platform)).fetchall()
+
+    def replay(self, *, fund=None, platform=None, through="9999-12-31", events=None):
+        events = self.events(fund=fund, platform=platform, through=through) if events is None else events
+        accounts, redemptions = {}, {}
+        rules = {row["id"]: (row["basis"], json.loads(row["tiers"]))
+                 for row in self.store.db.execute("SELECT * FROM fee_schedules")}
+        for row in events:
+            self.apply(row, accounts, rules, redemptions)
+        return accounts, redemptions
+
+    @staticmethod
+    def apply(row, accounts, rules, redemptions):
+        account = accounts.setdefault((row["fund"], row["platform"]), Account([]))
+        kind = row["kind"]
+        amount, shares = (decimal(row[key] or 0) for key in ("amount", "shares"))
+        if kind == "cash":
+            account.dividends += amount
+            return
+        if kind != "sell":
+            account.lots.append(Lot(row["source"], row["day"], row["confirmed"], shares, amount))
+            if kind != "reinvest":
+                account.invested += amount
+            return
+        eligible = sorted((lot for lot in account.lots if lot.shares and lot.confirmed <= row["day"]),
+                          key=lambda lot: lot.day)
+        if sum((lot.shares for lot in eligible), ZERO) < shares:
+            raise ValueError(f'{row["fund"]} / {row["platform"]} 在 {row["day"]} 可赎回份额不足')
+        nav = decimal(row["nav"])
+        basis, tiers = rules.get(row["schedule"], ("request", [(0, "0")]))
+        cutoff = row["day"] if basis == "request" else row["confirmed"]
+        remaining, fee_remaining = shares, decimal(row["fee"] or 0)
+        if fee_remaining > shares * nav:
+            raise ValueError("赎回费不能超过赎回金额")
+        breakdown = []
+        for lot in eligible:
+            used = min(lot.shares, remaining)
+            days = (date.fromisoformat(cutoff) - date.fromisoformat(lot.confirmed)).days
+            rate = next(decimal(value) for lower, value in reversed(tiers) if days >= lower)
+            cost = lot.cost if used == lot.shares else lot.cost * used / lot.shares
+            if row["fee"] is None:
+                fee = used * nav * rate / 100
+            else:
+                fee = fee_remaining if used == remaining else decimal(row["fee"]) * used / shares
+                fee_remaining -= fee
+            income = used * nav - fee
+            lot.shares -= used
+            lot.cost -= cost
+            remaining -= used
+            account.proceeds += income
+            account.realized += income - cost
+            breakdown.append(dict(source=lot.source, day=lot.day, shares=used, days=days,
+                                  rate=rate, fee=fee, proceeds=income, realized=income - cost))
+            if not remaining:
+                break
+        redemptions[row["ordinal"]] = breakdown
