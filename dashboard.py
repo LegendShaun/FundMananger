@@ -1,0 +1,179 @@
+from calendar import monthrange
+from datetime import date
+
+from PySide6.QtCore import QDate, QPointF, Qt
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import (QComboBox, QDateEdit, QFormLayout, QGridLayout, QHBoxLayout,
+                               QLabel, QVBoxLayout, QWidget)
+
+from scheduler import today
+from ui_common import attempt, button, fmt
+
+COLORS = ("#54dfc0", "#78a6ff", "#f6bb79", "#be9fff", "#ed95ac")
+
+
+class Trend(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(230)
+        self.days, self.lines = [], []
+
+    def display(self, rows, lines):
+        self.days = [row.day for row in rows]
+        self.lines = [(label, [getattr(row, field) for row in rows]) for label, field in lines]
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillRect(self.rect(), QColor("#18232d"))
+        if not self.days:
+            return
+        values = [float(value) for _, line in self.lines for value in line if value is not None]
+        if not values:
+            painter.setPen(QColor("#b8c9d7"))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "此日期范围暂无可绘制数据")
+            return
+        low, high = min(values + [0]), max(values + [0])
+        height, width = self.height() - 72, self.width() - 105
+        if high == low:
+            high = low + 1
+        for index in range(5):
+            y = 28 + index * height / 4
+            painter.setPen(QColor("#2e4050"))
+            painter.drawLine(QPointF(84, y), QPointF(84 + width, y))
+            painter.setPen(QColor("#b8c9d7"))
+            painter.drawText(QPointF(9, y + 4), f"{high - index * (high - low) / 4:,.2f}")
+        for color, (label, line) in zip(COLORS, self.lines):
+            path, previous = QPainterPath(), False
+            painter.setPen(QPen(QColor(color), 2))
+            for index, value in enumerate(line):
+                if value is None:
+                    previous = False
+                    continue
+                x = 84 + index * width / max(len(line) - 1, 1)
+                y = 28 + height * (high - float(value)) / (high - low)
+                if previous:
+                    path.lineTo(x, y)
+                else:
+                    path.moveTo(x, y)
+                    painter.drawEllipse(QPointF(x, y), 2, 2)
+                previous = True
+            painter.drawPath(path)
+            start = 85 + self.lines.index((label, line)) * 117
+            painter.drawText(QPointF(start, self.height() - 9), label)
+        painter.setPen(QColor("#b8c9d7"))
+        painter.drawText(QPointF(84, self.height() - 25), self.days[0])
+        painter.drawText(QPointF(self.width() - 105, self.height() - 25), self.days[-1])
+
+
+def months_ago(current, months):
+    index = current.year * 12 + current.month - 1 - months
+    year, month = divmod(index, 12)
+    return date(year, month + 1, min(current.day, monthrange(year, month + 1)[1]))
+
+
+class Dashboard(QWidget):
+    def __init__(self, app, detail=False):
+        super().__init__()
+        self.app, self.detail = app, detail
+        self.fund, self.platform, self.period = QComboBox(), QComboBox(), QComboBox()
+        for label, value in (("近一个月", 1), ("近三个月", 3), ("近半年", 6), ("近一年", 12),
+                             ("全部历史", 0), ("自定义", -1)):
+            self.period.addItem(label, value)
+        self.start, self.end = QDateEdit(), QDateEdit()
+        for widget in (self.start, self.end):
+            widget.setCalendarPopup(True)
+            widget.setDisplayFormat("yyyy-MM-dd")
+        self.start.setDate(QDate.fromString(months_ago(today(), 1).isoformat(), "yyyy-MM-dd"))
+        self.end.setDate(QDate.fromString(today().isoformat(), "yyyy-MM-dd"))
+        self.metrics = {}
+        layout = QVBoxLayout(self)
+        controls = QGridLayout()
+        for i, (label, widget) in enumerate((("基金", self.fund), ("平台", self.platform),
+                                             ("区间", self.period), ("起始", self.start), ("截止", self.end))):
+            controls.addWidget(QLabel(label), 0, i)
+            controls.addWidget(widget, 1, i)
+        controls.addWidget(button("查询", lambda: attempt(self, self.render)), 1, 5)
+        layout.addLayout(controls)
+        self.line_mode = QComboBox()
+        self.line_mode.addItem("持仓市值与累计投入", "assets")
+        if detail:
+            self.line_mode.addItem("持仓成本与持仓收益", "profit")
+            self.line_mode.addItem("净值与平均成本", "price")
+        self.line_mode.currentIndexChanged.connect(lambda: attempt(self, self.render))
+        layout.addWidget(self.line_mode)
+        summary = QGridLayout()
+        self.labels = [
+            ("value", "持仓市值"), ("cost", "持仓成本"), ("unrealized", "持仓收益"), ("cumulative", "累计投资收益"),
+            ("cumulative_pct", "累计收益率"), ("shares", "持有份额"), ("average", "平均成本"),
+            ("nav", "单位净值"), ("unrealized_pct", "持仓收益率"), ("realized", "已实现卖出收益"),
+        ]
+        for index, (key, label) in enumerate(self.labels):
+            caption = QLabel(label)
+            value = QLabel("—")
+            value.setObjectName("metric")
+            summary.addWidget(caption, index // 5 * 2, index % 5)
+            summary.addWidget(value, index // 5 * 2 + 1, index % 5)
+            self.metrics[key] = value
+        layout.addLayout(summary)
+        self.change = QLabel()
+        self.change.setWordWrap(True)
+        layout.addWidget(self.change)
+        self.chart = Trend()
+        layout.addWidget(self.chart, 1)
+        foot = QLabel("累计收益率分母为累计外部买入投入减累计卖出净入账，分母非正时显示 —。历史估值使用截至当日最近一次有效净值。")
+        foot.setWordWrap(True)
+        layout.addWidget(foot)
+        self.period.currentIndexChanged.connect(self.set_dates)
+        self.set_dates()
+
+    def set_dates(self):
+        use_custom = self.period.currentData() == -1
+        self.start.setEnabled(use_custom)
+        self.end.setEnabled(use_custom)
+
+    def refresh(self, code=None):
+        for combo, query, empty in (
+                (self.fund, "SELECT code,name FROM funds ORDER BY position", "全部基金"),
+                (self.platform, "SELECT name,name FROM platforms ORDER BY name", "全部平台")):
+            old = code if combo is self.fund and code else combo.currentData()
+            combo.clear()
+            combo.addItem(empty, None)
+            for key, name in self.app.store.db.execute(query):
+                combo.addItem(f"{key} · {name}" if combo is self.fund else name, key)
+            combo.setCurrentIndex(max(0, combo.findData(old)))
+        self.fund.setEnabled(not self.detail)
+        self.render()
+
+    def render(self):
+        period = self.period.currentData()
+        last = today()
+        if period == -1:
+            start, end = (item.date().toString("yyyy-MM-dd") for item in (self.start, self.end))
+            if end > last.isoformat():
+                raise ValueError("结束日期不能晚于今天")
+        else:
+            end = last.isoformat()
+            start = months_ago(last, period).isoformat() if period else self.app.history.earliest(end)
+            self.start.setDate(QDate.fromString(start, "yyyy-MM-dd"))
+            self.end.setDate(QDate.fromString(end, "yyyy-MM-dd"))
+        filters = dict(fund=self.fund.currentData(), platform=self.platform.currentData())
+        rows = list(self.app.history.series(start, end, **filters))
+        row = rows[-1]
+        for key, metric in self.metrics.items():
+            value = getattr(row, key)
+            if key in {"shares", "average"} and filters["fund"] is None:
+                value = None
+            metric.setText(fmt(value, 4 if key in {"nav", "average", "shares"} else 2)
+                           + ("%" if value is not None and key.endswith("_pct") else ""))
+        changes = self.app.history.changes(end, **filters)
+        self.change.setText(f"{end}  净值变化 {fmt(changes['nav'], 4)} · 持仓收益变化 {fmt(changes['unrealized'])} · "
+                            f"新增投入 {fmt(changes['invested'])} · 累计收益变化 {fmt(changes['investment_profit'])}"
+                            + (f" · 最近净值 {row.nav_day}" if row.nav_day else ""))
+        lines = {
+            "assets": [("持仓市值", "value"), ("累计投入", "invested")],
+            "profit": [("持仓成本", "cost"), ("持仓收益", "unrealized")],
+            "price": [("单位净值", "nav"), ("平均成本", "average")],
+        }
+        self.chart.display(rows, lines[self.line_mode.currentData()])
