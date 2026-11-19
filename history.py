@@ -26,6 +26,7 @@ class Snapshot:
     cumulative: Decimal | None
     cumulative_pct: Decimal | None
     holding_observed: bool
+    daily_profit_observed: bool
     daily_profit: Decimal | None = None
 
 
@@ -87,6 +88,11 @@ class History:
         db = self.store.db
         rules = {row["id"]: (row["basis"], json.loads(row["tiers"]))
                  for row in db.execute("SELECT * FROM fee_schedules")}
+        qdii_funds = {
+            code for code, name, kind in db.execute(
+                "SELECT code,name,kind FROM funds WHERE ? IS NULL OR code=?", (fund, fund))
+            if "QDII" in f"{name} {kind}".upper() or "海外" in kind
+        }
         quotes = {}
         for code, day, nav in db.execute("""
             SELECT fund,day,nav FROM market_days WHERE nav IS NOT NULL AND day<=?
@@ -98,6 +104,8 @@ class History:
 
         accounts = {}
         def quote(code, day):
+            if day is None:
+                return None, None
             days, values = quotes.get(code, ([], []))
             index = bisect_right(days, day) - 1
             return (values[index], days[index]) if index >= 0 else (None, None)
@@ -118,6 +126,8 @@ class History:
                         opening_accounts.add((event["fund"], event["platform"]))
                     self.ledger.apply(event, accounts, rules, {})
                 pending = next(groups, None)
+            daily_profit_observed = holding_observed
+            prior_day = (current - timedelta(days=1)).isoformat() if current > date.min else None
             nav, nav_day = quote(fund, day)
             shares = cost = value = invested = proceeds = dividends = realized = ZERO
             unpriced = False
@@ -135,18 +145,24 @@ class History:
                 holding_observed |= price_day == day
                 if price is None:
                     unpriced = True
-                    current_profits[key] = None
                 else:
-                    market_value = qty * price
-                    value += market_value
-                    current_profits[key] = market_value + account.proceeds + account.dividends - account.invested
+                    value += qty * price
+
+                profit_day = prior_day if code in qdii_funds else day
+                profit_price, profit_quote_day = (quote(code, profit_day)
+                                                  if qty and profit_day != day else (price, price_day))
+                daily_profit_observed |= profit_quote_day is not None and profit_quote_day == profit_day
+                current_profits[key] = (
+                    qty * profit_price + account.proceeds + account.dividends - account.invested
+                    if profit_price is not None else None
+                )
             if current >= start_date:
                 unrealized = None if unpriced else value - cost
                 cumulative = None if unpriced else value + proceeds + dividends - invested
                 yield Snapshot(day, shares, cost, cost / shares if shares else None, nav, nav_day,
                                None if unpriced else value, unrealized, ratio(unrealized, cost),
                                invested, proceeds, dividends, realized, cumulative,
-                               ratio(cumulative, invested - proceeds), holding_observed,
+                               ratio(cumulative, invested - proceeds), holding_observed, daily_profit_observed,
                                daily_profit(previous_profits, current_profits, opening_accounts))
             previous_profits = current_profits
             if current == finish:

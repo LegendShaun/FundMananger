@@ -50,6 +50,38 @@ class HistoryTests(unittest.TestCase):
         [(_, no_data)] = history.timeline("2026-01-02", "2026-01-02", platform="B")
         self.assertEqual(no_data["investment_profit"], 0)
 
+    def test_qdii_daily_profit_uses_previous_day_nav_and_confirmation_day_cash_flows(self):
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        Plans(store)
+        Simulation(store)
+        ledger = Ledger(store)
+        market = Market(ledger)
+        history = History(ledger)
+        for code, name, kind in (
+            ("000001", "Domestic", "指数型-股票"),
+            ("000002", "Overseas", "指数型-海外股票"),
+            ("000003", "Overseas (qdii)", ""),
+        ):
+            store.save_fund(code, name, kind, holdings=[("A", "2026-11-18", 10, 20, 2)])
+            for day, nav in (("2026-11-17", "1.8"), ("2026-11-18", "2"), ("2026-11-19", "2.1")):
+                market.manual(code, day, nav=nav)
+        ledger.record("000002", "A", "buy", "2026-11-18", confirmed="2026-11-19", amount=20, nav=2)
+
+        self.assertIsNone(history.changes("2026-11-18")["daily_profit"])
+        self.assertEqual(history.changes("2026-11-19", fund="000001")["daily_profit"], Decimal("1"))
+        for code in ("000002", "000003"):
+            self.assertEqual(history.changes("2026-11-19", fund=code)["daily_profit"], Decimal("2"))
+        qdii = history.at("2026-11-19", fund="000002")
+        self.assertEqual((qdii.nav_day, qdii.value), ("2026-11-19", Decimal("42")))
+        self.assertEqual(history.changes("2026-11-19", fund="000002")["invested"], 20)
+        self.assertEqual(history.changes("2026-11-19", platform="A")["daily_profit"], Decimal("5"))
+        delayed = history.at("2026-11-20", fund="000002")
+        self.assertEqual(delayed.daily_profit, Decimal("2"))
+        self.assertTrue(delayed.daily_profit_observed)
+        self.assertFalse(delayed.holding_observed)
+        self.assertFalse(history.at("2026-11-21", fund="000002").daily_profit_observed)
+
     def test_daily_profit_skips_only_the_fund_and_platform_opened_that_day(self):
         store = Store(":memory:")
         self.addCleanup(store.db.close)

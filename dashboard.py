@@ -10,7 +10,7 @@ from scheduler import today
 from ui_common import ISO_DATE, attempt, button, date_editor, display_time, fmt, populate, table
 
 COLORS = ("#54dfc0", "#78a6ff", "#f6bb79", "#be9fff", "#ed95ac")
-DAILY_PROFIT_HINT = "当日收益 = 当天与前一天的持仓市值差 − 当天确认的买入投入（含定投）＋ 当天赎回净额 ＋ 当天现金分红。初始持仓仅跳过对应基金和平台的当日收益。"
+DAILY_PROFIT_HINT = "当日收益 = 收益估值变化（QDII 采用前一日净值，其他基金采用当日净值） − 当天确认的买入投入（含定投）＋ 当天赎回净额 ＋ 当天现金分红。初始持仓仅跳过对应基金和平台的当日收益。"
 
 
 class Trend(QWidget):
@@ -186,7 +186,7 @@ class Dashboard(QWidget):
         filters = dict(fund=self.fund.currentData(), platform=self.platform.currentData())
         timeline = list(self.app.history.timeline(start, end, **filters))
         row, changes = timeline[-1]
-        observed = [(sample, delta) for sample, delta in timeline if sample.holding_observed]
+        observed = [(sample, delta) for sample, delta in timeline if sample.daily_profit_observed]
         daily_profit = None
         caption = self.daily_profit_label
         if observed:
