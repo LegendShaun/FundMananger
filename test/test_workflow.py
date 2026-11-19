@@ -5,6 +5,8 @@ import unittest
 
 from application import Application
 from backup import Backups
+from fund_page import execution_cells, execution_rows
+from market import Feed, PurchaseRule, Quote
 
 
 class WorkflowTests(unittest.TestCase):
@@ -47,3 +49,36 @@ class WorkflowTests(unittest.TestCase):
                     restored.close()
             finally:
                 app.close()
+
+    def test_refreshed_nav_is_visible_while_purchase_status_is_pending(self):
+        day = "2026-11-18"
+        fund = "000001"
+        app = Application(":memory:")
+        self.addCleanup(app.close)
+        app.store.save_fund(fund, "Fund")
+        plan = app.plans.save(fund, start_day=day, platform="A", amount=10, confirmation_days=0)
+        app.scheduler.run(date.fromisoformat(day))
+
+        class Source:
+            def __init__(self, rule):
+                self.rule = rule
+
+            def fetch(self, code, start, end):
+                return Feed("Test", [Quote(code, end, nav="2")], purchase_rules=[self.rule])
+
+        def update(rule):
+            self.assertFalse(app.market.refresh(fund, day, day, [Source(rule)]))
+            app.scheduler.run(date.fromisoformat(day))
+            row, = execution_rows(app.store.db, fund)
+            return row, execution_cells(row)
+
+        row, cells = update(PurchaseRule(fund, day, "", "limited"))
+        self.assertEqual((row["status"], row["actual_nav"]), ("pending", None))
+        self.assertEqual((cells[6], cells[8], cells[10]), ("限大额（待核实购买平台限额）", "2.0000", "—"))
+
+        row, cells = update(PurchaseRule(fund, day, "A", "limited", "9"))
+        self.assertEqual((row["status"], cells[6], cells[8]), ("pending", "待核实（超过平台限额 9.00）", "2.0000"))
+
+        row, cells = update(PurchaseRule(fund, day, "A", "limited", "10"))
+        self.assertEqual((row["status"], cells[8], cells[10]), ("filled", "2.0000", "5.00"))
+        self.assertEqual(row["plan"], plan)

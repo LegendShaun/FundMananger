@@ -1,4 +1,5 @@
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 
 from PySide6.QtCore import QCollator, QLocale, Qt
@@ -31,8 +32,13 @@ def execution_status(row):
     if row["status"] == "pending":
         if row["conflict"]:
             return "待核对行情来源"
+        limit = row["channel_limit"]
+        if limit is not None and Decimal(row["amount"]) > Decimal(limit):
+            return f"待核实（超过平台限额 {fmt(limit)}）"
+        if "limited" in (row["history_state"], row["channel_state"]) and limit is None:
+            return "限大额（待核实购买平台限额）"
         if row["market_nav"] is not None:
-            return "待核实申购状态或限额"
+            return "待核实申购状态"
         return "待获取当日申购状态和净值"
     return STATUS[row["status"]] + ("（已修正）" if row["overridden"] else "")
 
@@ -45,6 +51,8 @@ def execution_rows(db, fund=None):
             COALESCE(o.amount,v.amount) amount, COALESCE(o.platform,v.platform) platform,
             COALESCE(o.nav,e.nav) actual_nav, COALESCE(o.shares,e.shares) actual_shares,
             COALESCE(o.fee,e.fee) actual_fee, m.nav market_nav, x.day IS NOT NULL AS conflict,
+            h.state history_state, r.state channel_state,
+            CASE WHEN r.observed_only=0 OR h.state=r.state THEN r.daily_limit END AS channel_limit,
             v.rate,v.discount,v.fixed_fee
         FROM plans p JOIN executions e ON p.id=e.plan
         JOIN funds f ON f.code=p.fund
@@ -52,6 +60,10 @@ def execution_rows(db, fund=None):
         LEFT JOIN execution_overrides o ON o.plan=e.plan AND o.execution_day=e.day
         LEFT JOIN market_days m ON m.fund=p.fund AND m.day=COALESCE(o.day,e.application_day,e.day)
         LEFT JOIN quote_conflicts x ON x.fund=p.fund AND x.day=COALESCE(o.day,e.application_day,e.day)
+        LEFT JOIN subscription_rules h ON h.fund=p.fund AND h.day=COALESCE(o.day,e.application_day,e.day)
+            AND h.platform=''
+        LEFT JOIN subscription_rules r ON r.fund=p.fund AND r.day=COALESCE(o.day,e.application_day,e.day)
+            AND r.platform=COALESCE(o.platform,v.platform)
         WHERE (? IS NULL OR p.fund=?) ORDER BY e.day DESC,e.plan DESC
     """, (fund, fund)).fetchall()
 
@@ -59,12 +71,15 @@ def execution_rows(db, fund=None):
 def execution_cells(row):
     completed = row["status"] == "filled" and not row["failed"]
     purchased = row["actual_day"] != row["day"] or (row["status"] != "failed" and not row["failed"])
+    nav = row["actual_nav"]
+    if row["status"] in {"pending", "waiting_nav", "waiting_confirmation"}:
+        nav = None if row["conflict"] else row["market_nav"] or nav
     return (
         row["plan"], row["version"], display_time(row["day"]),
         display_time(row["actual_day"]) if purchased else None,
         display_time(row["actual_confirmation"]) if completed else None,
         row["platform"], execution_status(row), fmt(row["amount"]),
-        fmt(row["actual_nav"], 4), fmt(row["actual_fee"]), fmt_shares(row["actual_shares"]),
+        fmt(nav, 4), fmt(row["actual_fee"]), fmt_shares(row["actual_shares"]),
     )
 
 
