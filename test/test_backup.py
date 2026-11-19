@@ -1,4 +1,7 @@
+from contextlib import closing
+from decimal import Decimal
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -21,6 +24,21 @@ class BackupTests(unittest.TestCase):
             self.backups.restore_sqlite(path)
             self.assertEqual(self.app.store.funds()[0]["code"], "000001")
 
+    def test_version_three_backup_keeps_original_fractions_and_uses_rounded_shares(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "previous.sqlite3"
+            self.backups.backup_sqlite(path)
+            with closing(sqlite3.connect(path)) as source, source:
+                source.execute("ALTER TABLE transactions DROP COLUMN shares_rounded")
+                source.execute("PRAGMA user_version = 3")
+                source.execute("""
+                    INSERT INTO transactions(fund,platform,kind,day,confirmed,amount,nav,shares,fee)
+                    VALUES ('000001','A','buy','2026-01-02','2026-01-02','3','2','1.005','0')
+                """)
+            self.backups.restore_sqlite(path)
+            self.assertEqual(self.app.store.db.execute("SELECT shares FROM transactions").fetchone()[0], "1.005")
+            self.assertEqual(self.app.history.at("2026-01-03", fund="000001").shares, Decimal("11.01"))
+
     def test_excel_round_trip_and_invalid_import(self):
         from openpyxl import load_workbook
 
@@ -34,7 +52,6 @@ class BackupTests(unittest.TestCase):
             workbook["initial_holdings"]["A2"] = "111111"
             workbook.save(path)
             workbook.close()
-            import sqlite3
             with self.assertRaises(sqlite3.IntegrityError):
                 self.backups.restore_xlsx(path)
             self.assertEqual(self.app.store.funds()[0]["code"], "000001")

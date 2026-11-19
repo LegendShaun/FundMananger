@@ -5,6 +5,7 @@ from PySide6.QtCore import QDate, QThread, Qt, Signal
 from PySide6.QtWidgets import (QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFormLayout, QHeaderView,
                                QLineEdit, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem)
 
+from fund_store import round_shares
 from scheduler import CHINA, today
 
 ISO_DATE = "yyyy-MM-dd"
@@ -27,6 +28,10 @@ class Work(QThread):
 
 def fmt(value, places=2):
     return "—" if value is None else f"{Decimal(value):,.{places}f}"
+
+
+def fmt_shares(value):
+    return fmt(round_shares(value)) if value is not None else fmt(None)
 
 
 def display_time(value):

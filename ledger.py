@@ -238,9 +238,9 @@ class Ledger:
     @staticmethod
     def match_redemption(row, lots):
         # Old redemptions keep their original FIFO allocation to close legacy lots.
-        # Project each remaining balance to cents before calculating proceeds or cost.
+        # Round the remaining balance before calculating proceeds or cost.
         legacy = not row["shares_rounded"]
-        shares = decimal(row["shares"])
+        shares = decimal(row["shares"]) if legacy else positive_shares(row["shares"])
         eligible = sorted((lot for lot in lots if lot.confirmed <= row["day"]), key=lambda lot: lot.day)
         balances = [lot.legacy_remaining if legacy else lot.shares for lot in eligible]
         if sum(balances, ZERO) < shares:
@@ -282,9 +282,10 @@ class Ledger:
         basis, tiers = rules.get(row["schedule"], ("request", [(0, "0")]))
         cutoff = row["day"] if basis == "request" else row["confirmed"]
         fee_remaining = decimal(row["fee"] or 0)
-        if fee_remaining > shares * nav:
-            raise ValueError("赎回费不能超过赎回金额")
         quantity = sum((used for _, used in matches), ZERO)
+        allowed_fee_shares = quantity if row["shares_rounded"] else shares
+        if fee_remaining > allowed_fee_shares * nav:
+            raise ValueError("赎回费不能超过赎回金额")
         remaining = quantity
         breakdown = []
         for lot, used in matches:
