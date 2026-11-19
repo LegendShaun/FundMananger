@@ -460,7 +460,7 @@ class FundDetail(QWidget):
 
     def plan(self):
         previous = self.db.execute("""
-            SELECT p.state,v.* FROM plans p JOIN plan_versions v ON v.plan=p.id
+            SELECT p.state,p.created,v.* FROM plans p JOIN plan_versions v ON v.plan=p.id
             WHERE p.fund=? ORDER BY (p.state!='ended') DESC,p.id DESC,v.version DESC LIMIT 1
         """, (self.code,)).fetchone()
         values = dict(previous) if previous else {}
@@ -468,7 +468,7 @@ class FundDetail(QWidget):
         dialog = PlanForm(
             self, "修改定投计划" if plan_id else "创建定投计划", values,
             lambda entry: self.app.plans.save(self.code, plan=plan_id, **entry),
-            creating=plan_id is None,
+            start_day=local_day(values["created"]).isoformat() if plan_id else None,
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.on_quote_refresh(self.code)

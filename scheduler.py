@@ -60,8 +60,11 @@ class Scheduler:
             scheduled = dict(self.dates(current_plan, local_day(plan["created"]), through))
             for day, version in scheduled.items():
                 if day not in previous:
-                    statuses[(current_plan, day)] = self.simulation.check(
-                        current_plan, day.isoformat(), version, known_closed=self.is_closed(plan["fund"], day), through=through)
+                    status = self.simulation.check(
+                        current_plan, day.isoformat(), version,
+                        known_closed=self.is_closed(plan["fund"], day), through=through, scheduled=True)
+                    if status is not None:
+                        statuses[(current_plan, day)] = status
             for day, record in previous.items():
                 if record["status"] in {"pending", "waiting_nav", "waiting_confirmation"}:
                     application_day = date.fromisoformat(record["application_day"]) if record["application_day"] else day
@@ -69,7 +72,9 @@ class Scheduler:
                         version = record["version"]
                         if record["status"] == "pending" and application_day == day:
                             version = scheduled.get(day, version)
-                        statuses[(current_plan, day)] = self.simulation.check(
+                        status = self.simulation.check(
                             current_plan, day.isoformat(), version,
-                            known_closed=self.is_closed(plan["fund"], application_day), through=through)
+                            known_closed=self.is_closed(plan["fund"], application_day), through=through, scheduled=True)
+                        if status is not None:
+                            statuses[(current_plan, day)] = status
         return statuses

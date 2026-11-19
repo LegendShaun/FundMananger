@@ -54,6 +54,27 @@ class SchedulerTests(unittest.TestCase):
         """)
         self.assertEqual([tuple(row) for row in rows], [(plan, 1), (plan, 2)])
 
+    def test_edit_start_backfills_and_postponing_keeps_accepted_executions(self):
+        app = Application(":memory:")
+        self.addCleanup(app.close)
+        fund = "000001"
+        app.store.save_fund(fund, "Fund")
+        first = date(2026, 11, 18)
+        later = date(2026, 11, 20)
+        plan = app.plans.save(fund, start_day=later, platform="A", amount=100, confirmation_days=0)
+        self.assertEqual(app.plans.save(fund, plan=plan, start_day=first), plan)
+        app.simulation.record_market_day(fund, first.isoformat(), subscription_open=True, nav=2)
+        app.scheduler.run(later, plan_id=plan)
+        self.assertEqual([tuple(row) for row in app.store.db.execute(
+            "SELECT day,status FROM executions ORDER BY day")],
+            [("2026-11-18", "filled"), ("2026-11-19", "pending"), ("2026-11-20", "pending")])
+        self.assertEqual(app.plans.save(fund, plan=plan, start_day=later), plan)
+        self.assertIsNone(app.simulation.check(plan, "2026-11-19", 1, scheduled=True))
+        app.scheduler.run(later, plan_id=plan)
+        self.assertEqual([tuple(row) for row in app.store.db.execute(
+            "SELECT day,status FROM executions ORDER BY day")],
+            [("2026-11-18", "filled"), ("2026-11-20", "pending")])
+
     def test_plan_created_before_dawn_uses_the_same_beijing_trading_date(self):
         store = Store(":memory:")
         self.addCleanup(store.db.close)

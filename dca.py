@@ -64,8 +64,6 @@ class Plans:
         now = datetime.now(timezone.utc)
         today = now.astimezone(CHINA).date()
         start_day = date.fromisoformat(str(start_day)) if start_day is not None else None
-        if plan is not None and start_day is not None:
-            raise ValueError("生效日期仅在新建定投计划时设置")
         with self.store.write() as db:
             previous = db.execute("""
                 SELECT v.* FROM plan_versions v JOIN plans p ON p.id=v.plan
@@ -97,8 +95,14 @@ class Plans:
             current = db.execute("SELECT id,created FROM plans WHERE fund=? AND state!='ended'", (fund,)).fetchone()
             if plan is not None and (not current or current["id"] != plan or not previous):
                 raise ValueError("Select an active plan")
+            current_start = datetime.fromisoformat(current["created"]).astimezone(CHINA).date() if current else None
+            if plan is not None and start_day is not None and start_day != current_start:
+                self.move_start(db, plan, start_day, current_start)
+                current_start = start_day
+                previous = db.execute("SELECT * FROM plan_versions WHERE plan=? AND version=?",
+                                      (plan, previous["version"])).fetchone()
             if current and previous and previous["plan"] == current["id"] and plan_terms(previous) == plan_terms(options):
-                if start_day is None or datetime.fromisoformat(current["created"]).astimezone(CHINA).date() == start_day:
+                if start_day is None or current_start == start_day:
                     return current["id"]
             if plan is None and current:
                 raise ValueError("This fund already has an active plan")
@@ -133,6 +137,27 @@ class Plans:
                   str(discount), int(bool(options["month_end"])), str(fixed) if fixed is not None else None,
                   confirmation_days))
             return plan
+
+    @staticmethod
+    def move_start(db, plan, start_day, previous_start):
+        effective = start_timestamp(start_day).isoformat()
+        db.execute("UPDATE plans SET created=? WHERE id=?", (effective, plan))
+        if start_day < previous_start:
+            db.execute("""
+                UPDATE plan_versions SET effective=?
+                WHERE plan=? AND version=(SELECT MIN(version) FROM plan_versions WHERE plan=?)
+                AND datetime(effective)>datetime(?)
+            """, (effective, plan, plan, effective))
+            db.execute("""
+                UPDATE plan_events SET effective=?
+                WHERE id=(SELECT id FROM plan_events WHERE plan=? ORDER BY effective,id LIMIT 1)
+                AND datetime(effective)>datetime(?)
+            """, (effective, plan, effective))
+        elif db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='executions'").fetchone():
+            db.execute("""
+                DELETE FROM executions WHERE plan=? AND day<? AND status='pending'
+                AND (application_day IS NULL OR application_day=day)
+            """, (plan, start_day.isoformat()))
 
     def merge_duplicate_versions(self):
         with self.store.write() as db:

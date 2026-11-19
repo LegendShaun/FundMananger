@@ -126,12 +126,16 @@ class Simulation:
                     nav=COALESCE(excluded.nav,market_days.nav)
             """, (fund, day, subscription_open, str(nav) if nav is not None else None))
 
-    def check(self, plan, day, version, *, known_closed=False, through=None):
+    def check(self, plan, day, version, *, known_closed=False, through=None, scheduled=False):
         day = date.fromisoformat(day).isoformat()
         through = date.fromisoformat(str(through)).isoformat() if through is not None else day
         with self.store.write() as db:
             previous = db.execute("SELECT status,application_day FROM executions WHERE plan=? AND day=?",
                                   (plan, day)).fetchone()
+            if scheduled and previous is None and db.execute(
+                "SELECT 1 FROM plans WHERE id=? AND date(created,'+8 hours')<=?", (plan, day)
+            ).fetchone() is None:
+                return None
             application_day = (previous["application_day"] if previous else None) or day
             if through < application_day:
                 raise ValueError("确认检查日期不能早于申购日期")
