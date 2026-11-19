@@ -3,11 +3,11 @@ from datetime import date
 
 from PySide6.QtCore import QDate, QPointF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import (QComboBox, QDateEdit, QFormLayout, QGridLayout, QHBoxLayout,
+from PySide6.QtWidgets import (QComboBox, QGridLayout,
                                QLabel, QTabWidget, QVBoxLayout, QWidget)
 
 from scheduler import today
-from ui_common import attempt, button, fmt, populate, table
+from ui_common import ISO_DATE, attempt, button, date_editor, display_time, fmt, populate, table
 
 COLORS = ("#54dfc0", "#78a6ff", "#f6bb79", "#be9fff", "#ed95ac")
 
@@ -66,12 +66,12 @@ class Trend(QWidget):
         painter.setPen(QColor("#b8c9d7"))
         baseline = self.height() - 25
         if len(self.days) == 1:
-            label = self.days[0]
+            label = display_time(self.days[0])
             center = 84 + width / 2
             painter.drawText(QPointF(center - painter.fontMetrics().horizontalAdvance(label) / 2, baseline), label)
         else:
-            painter.drawText(QPointF(84, baseline), self.days[0])
-            label = self.days[-1]
+            painter.drawText(QPointF(84, baseline), display_time(self.days[0]))
+            label = display_time(self.days[-1])
             painter.drawText(QPointF(84 + width - painter.fontMetrics().horizontalAdvance(label), baseline), label)
 
 
@@ -89,12 +89,8 @@ class Dashboard(QWidget):
         for label, value in (("近一个月", 1), ("近三个月", 3), ("近半年", 6), ("近一年", 12),
                              ("全部历史", 0), ("自定义", -1)):
             self.period.addItem(label, value)
-        self.start, self.end = QDateEdit(), QDateEdit()
-        for widget in (self.start, self.end):
-            widget.setCalendarPopup(True)
-            widget.setDisplayFormat("yyyy-MM-dd")
-        self.start.setDate(QDate.fromString(months_ago(today(), 1).isoformat(), "yyyy-MM-dd"))
-        self.end.setDate(QDate.fromString(today().isoformat(), "yyyy-MM-dd"))
+        self.start = date_editor(months_ago(today(), 1).isoformat())
+        self.end = date_editor()
         self.metrics = {}
         layout = QVBoxLayout(self)
         controls = QGridLayout()
@@ -172,14 +168,14 @@ class Dashboard(QWidget):
         period = self.period.currentData()
         last = today()
         if period == -1:
-            start, end = (item.date().toString("yyyy-MM-dd") for item in (self.start, self.end))
+            start, end = (item.date().toString(ISO_DATE) for item in (self.start, self.end))
             if end > last.isoformat():
                 raise ValueError("结束日期不能晚于今天")
         else:
             end = last.isoformat()
             start = months_ago(last, period).isoformat() if period else self.app.history.earliest(end)
-            self.start.setDate(QDate.fromString(start, "yyyy-MM-dd"))
-            self.end.setDate(QDate.fromString(end, "yyyy-MM-dd"))
+            self.start.setDate(QDate.fromString(start, ISO_DATE))
+            self.end.setDate(QDate.fromString(end, ISO_DATE))
         filters = dict(fund=self.fund.currentData(), platform=self.platform.currentData())
         timeline = list(self.app.history.timeline(start, end, **filters))
         row, changes = timeline[-1]
@@ -194,9 +190,9 @@ class Dashboard(QWidget):
             nav_hint = " · 有持仓缺少净值，暂无法估值。可在数据管理刷新"
         elif filters["fund"] is not None and row.nav is None:
             nav_hint = " · 暂无净值，可在数据管理刷新"
-        self.change.setText(f"{end}  净值变化 {fmt(changes['nav'], 4)} · 持仓收益变化 {fmt(changes['unrealized'])} · "
+        self.change.setText(f"{display_time(end)}  净值变化 {fmt(changes['nav'], 4)} · 持仓收益变化 {fmt(changes['unrealized'])} · "
                             f"新增投入 {fmt(changes['invested'])} · 累计收益变化 {fmt(changes['investment_profit'])}"
-                            + (f" · 最近净值 {row.nav_day}" if row.nav_day else "")
+                            + (f" · 最近净值 {display_time(row.nav_day)}" if row.nav_day else "")
                             + ("（该日尚无新净值）" if row.nav_day and row.nav_day < end else "")
                             + nav_hint)
         lines = {
@@ -209,7 +205,7 @@ class Dashboard(QWidget):
                    if (sample.nav_day == sample.day if mode == "price" else sample.holding_observed)]
         self.chart.display(samples, lines[mode])
         daily_rows = [
-            (sample.day, fmt(delta["investment_profit"]), fmt(sample.cumulative),
+            (display_time(sample.day), fmt(delta["investment_profit"]), fmt(sample.cumulative),
              fmt(delta["invested"]), fmt(sample.value))
             for sample, delta in reversed(timeline) if sample.holding_observed
         ]

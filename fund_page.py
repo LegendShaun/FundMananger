@@ -11,7 +11,7 @@ from fund_form import FundForm
 from holding_form import InitialHoldingForm
 from plan_form import FREQUENCIES, PlanForm
 from scheduler import today
-from ui_common import Work, attempt, button, confirmed, fields, fmt, iso, populate, selected, table
+from ui_common import Work, attempt, button, confirmed, display_time, fields, fmt, iso, populate, selected, table
 
 STATE = {"running": "运行中", "paused": "已暂停", "ended": "已终止"}
 STATUS = {"pending": "待检查", "waiting_nav": "待净值", "failed": "失败", "filled": "模拟成交"}
@@ -81,7 +81,7 @@ class FundPage(QStackedWidget):
             available.sort(key=lambda pair: getattr(pair[1], field), reverse=self.sort_descending)
             records = available + missing
         keys = [row["code"] for row, _ in records]
-        populate(self.list, [(row["code"], row["name"], row["added"], fmt(metric.shares, 4),
+        populate(self.list, [(row["code"], row["name"], display_time(row["added"]), fmt(metric.shares, 4),
                               fmt(metric.cost), fmt(metric.value), fmt(metric.unrealized),
                               fmt(metric.unrealized_pct) + ("%" if metric.unrealized_pct is not None else ""))
                              for row, metric in records], keys)
@@ -286,7 +286,8 @@ class FundDetail(QWidget):
         self.title.setText(f'{self.code} · {fund["name"]}  {fund["kind"]}')
         self.overview.refresh(self.code)
         accounts, self.sales = self.app.ledger.replay(fund=self.code, through=iso())
-        populate(self.positions, [(platform, lot.source, lot.day, lot.confirmed, fmt(lot.shares, 4), fmt(lot.cost))
+        populate(self.positions, [(platform, lot.source, display_time(lot.day), display_time(lot.confirmed),
+                                   fmt(lot.shares, 4), fmt(lot.cost))
                                   for (_, platform), account in accounts.items() for lot in account.lots])
         versions = self.db.execute("""
             SELECT p.state,v.* FROM plans p JOIN plan_versions v ON v.plan=p.id
@@ -294,13 +295,13 @@ class FundDetail(QWidget):
         """, (self.code,)).fetchall()
         populate(self.plans, [(row["plan"], row["version"], STATE[row["state"]], row["platform"], row["amount"],
                               next(label for label, key in FREQUENCIES.items() if key == row["frequency"]),
-                              row["rate"] + "%", row["discount"] + " 折", row["fixed_fee"], row["effective"])
+                              row["rate"] + "%", row["discount"] + " 折", row["fixed_fee"], display_time(row["effective"]))
                              for row in versions], [row["plan"] for row in versions])
         active = next((row for row in versions if row["state"] == "running"), None)
         upcoming = []
         if active and not fund["archived"]:
             start = today() + timedelta(days=1)
-            upcoming = [day.isoformat() + ("（休市）" if self.app.is_closed(self.code, day) else "")
+            upcoming = [display_time(day.isoformat()) + ("（休市）" if self.app.is_closed(self.code, day) else "")
                         for day, _ in self.app.scheduler.dates(
                             active["plan"], start, start + timedelta(days=100))][:5]
         self.preview.setText("未来计划日期 " + ("、".join(upcoming) if upcoming else "—"))
@@ -315,13 +316,15 @@ class FundDetail(QWidget):
             WHERE p.fund=? ORDER BY e.day DESC,e.plan DESC
         """, (self.code,)).fetchall()
         self.execution_rows = {f'{row["plan"]}/{row["day"]}': row for row in records}
-        populate(self.executions, [(row["plan"], row["version"], row["day"], row["actual_day"], row["platform"],
+        populate(self.executions, [(row["plan"], row["version"], display_time(row["day"]),
+                                   display_time(row["actual_day"]), row["platform"],
                                    "已修正为失败" if row["failed"] else STATUS[row["status"]]
                                    + ("（已修正）" if row["overridden"] else ""), fmt(row["amount"]),
                                    fmt(row["actual_nav"], 4), fmt(row["actual_fee"]), fmt(row["actual_shares"], 4))
                                   for row in records], list(self.execution_rows))
         events = self.app.ledger.events(fund=self.code)
-        populate(self.transactions, [(row["source"], row["platform"], KINDS[row["kind"]], row["day"], row["confirmed"],
+        populate(self.transactions, [(row["source"], row["platform"], KINDS[row["kind"]],
+                                      display_time(row["day"]), display_time(row["confirmed"]),
                                       fmt(row["amount"]), fmt(row["nav"], 4), fmt(row["shares"], 4),
                                       fmt(sum(part["fee"] for part in self.sales[row["ordinal"]])
                                           if row["kind"] == "sell" and row["ordinal"] in self.sales else row["fee"]))
@@ -330,8 +333,9 @@ class FundDetail(QWidget):
         dividends = self.db.execute("""
             SELECT * FROM transactions WHERE fund=? AND kind IN ('cash','reinvest') ORDER BY confirmed DESC,id DESC
         """, (self.code,)).fetchall()
-        populate(self.dividends, [(row["id"], row["platform"], KINDS[row["kind"]], row["record_day"],
-                                 row["ex_day"], row["confirmed"], fmt(row["declared"] or row["amount"]),
+        populate(self.dividends, [(row["id"], row["platform"], KINDS[row["kind"]], display_time(row["record_day"]),
+                                 display_time(row["ex_day"]), display_time(row["confirmed"]),
+                                 fmt(row["declared"] or row["amount"]),
                                  fmt(row["amount"]), fmt(row["nav"], 4), fmt(row["shares"], 4)) for row in dividends])
         quotes = self.db.execute("""
             SELECT days.day, m.nav,m.subscription_open,s.nav_source,s.status_source,s.published,s.updated,c.detail
@@ -340,8 +344,9 @@ class FundDetail(QWidget):
             LEFT JOIN quote_sources s ON s.fund=? AND s.day=days.day
             LEFT JOIN quote_conflicts c ON c.fund=? AND c.day=days.day ORDER BY days.day DESC
         """, (self.code,) * 5).fetchall()
-        populate(self.quotes, [(row["day"], row["nav"], {None: "未知", 0: "关闭", 1: "可申购"}[row["subscription_open"]],
-                               row["nav_source"], row["status_source"], row["published"], row["updated"],
+        populate(self.quotes, [(display_time(row["day"]), row["nav"], {None: "未知", 0: "关闭", 1: "可申购"}[row["subscription_open"]],
+                               row["nav_source"], row["status_source"], display_time(row["published"]),
+                               display_time(row["updated"]),
                                "来源冲突" if row["detail"] else "") for row in quotes],
                  [row["day"] for row in quotes])
 
@@ -433,7 +438,7 @@ class FundDetail(QWidget):
     def sale_details(self):
         sale = selected(self.transactions)
         if sale in self.sales:
-            text = "\n".join(f'{part["day"]} · {fmt(part["shares"], 4)} 份 · {part["days"]} 天 · '
+            text = "\n".join(f'{display_time(part["day"])} · {fmt(part["shares"], 4)} 份 · {part["days"]} 天 · '
                              f'{fmt(part["rate"])}% · 费 {fmt(part["fee"])} · '
                              f'到账 {fmt(part["proceeds"])} · 收益 {fmt(part["realized"])}'
                              for part in self.sales[sale])

@@ -1,9 +1,8 @@
-from PySide6.QtCore import QDate
-from PySide6.QtWidgets import (QComboBox, QDateEdit, QDialog, QDialogButtonBox,
+from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox,
                                QFormLayout, QLabel, QLineEdit, QVBoxLayout)
 
 from fund_store import holding_amounts
-from ui_common import attempt, iso
+from ui_common import ISO_DATE, attempt, date_editor
 
 
 class InitialHoldingForm(QDialog):
@@ -24,10 +23,7 @@ class InitialHoldingForm(QDialog):
         self.platform.addItems(platforms)
         self.platform.setCurrentIndex(-1)
         self.platform.lineEdit().setPlaceholderText("选择已有平台，或输入新平台名称")
-        day = existing["day"] if existing is not None else iso()
-        self.day = QDateEdit(QDate.fromString(day, "yyyy-MM-dd"))
-        self.day.setCalendarPopup(True)
-        self.day.setDisplayFormat("yyyy-MM-dd")
+        self.day = date_editor(existing["day"] if existing is not None else None)
         self.shares, self.cost, self.average = QLineEdit(), QLineEdit(), QLineEdit()
         self.amount_fields = (self.shares, self.cost, self.average)
         if existing is not None:
@@ -85,7 +81,7 @@ class InitialHoldingForm(QDialog):
     def accept(self):
         holding = (
             self.platform.currentText().strip(),
-            self.day.date().toString("yyyy-MM-dd"),
+            self.day.date().toString(ISO_DATE),
             *self.entered_amounts(),
         )
         attempt(self, lambda: self.save([holding]), super().accept)

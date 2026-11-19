@@ -2,6 +2,10 @@
 
 Windows 桌面应用，支持基金多平台持仓、模拟定投、赎回与分红、收益分析和本地备份。
 
+## 界面时间
+
+日期显示为 `2026年11月19日`，有具体时间的记录按北京时间显示为 `2026年11月19日 09:30`。数据库仍使用 ISO 8601，其中 `T` 用来分隔日期和时间。
+
 ## 启动
 
 运行打包生成的 `dist/FundManager.exe`，或在项目根目录通过 Python 启动。主函数是 `main.py` 中的 `main()`。
@@ -49,7 +53,13 @@ python -m venv .venv
 - `transactions`、`fee_schedules`、`execution_overrides` 保存实际流水、历史费率和模拟成交修正。批次可按流水回放。
 - `market_days`、`quote_sources`、`quote_conflicts`、`corrections`、`daily_snapshots` 保存行情、来源、冲突、审计及可重建快照。
 
+## 发给另一台电脑
+
+将 `dist/FundManager.exe` 发到另一台兼容的 64 位 Windows 电脑，双击运行即可。该可执行文件已包含 Python 运行环境和应用依赖。若要迁移已有基金数据，在原电脑用“数据管理 → 备份 SQLite”导出一份备份，在新电脑的“数据管理 → 从 SQLite 恢复”中选择它。
+
 ## 测试与打包
+
+`test_*.py` 是开发用自动化测试，检查定投、持仓、收益和备份等功能。分发可执行文件时无需附带这些文件，继续开发时保留它们便于发现回归。
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-build.txt

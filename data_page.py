@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 from PySide6.QtWidgets import QFileDialog, QLabel, QTabWidget, QVBoxLayout, QWidget
@@ -5,7 +6,20 @@ from PySide6.QtWidgets import QFileDialog, QLabel, QTabWidget, QVBoxLayout, QWid
 from application import backup_directory
 from backup import Backups
 from fund_page import toolbar
-from ui_common import attempt, button, confirmed, fields, iso, populate, table
+from ui_common import attempt, button, confirmed, display_time, fields, iso, populate, table
+
+
+def display_correction(payload):
+    try:
+        data = json.loads(payload)
+    except (TypeError, ValueError):
+        return payload
+    if not isinstance(data, dict):
+        return payload
+    for key in ("day", "execution_day", "confirmed", "published", "updated"):
+        if isinstance(data.get(key), str):
+            data[key] = display_time(data[key])
+    return json.dumps(data, ensure_ascii=False)
 
 
 class DataPage(QWidget):
@@ -34,16 +48,21 @@ class DataPage(QWidget):
 
     def refresh(self):
         settings = self.app.settings()
-        last = settings.get("last_refresh", "尚未刷新")
+        last = display_time(settings.get("last_refresh", "尚未刷新"))
         error = settings.get("refresh_error", "")
         self.status.setText("最近联网刷新 " + last + ("\n" + error if error else ""))
         db = self.app.store.db
-        populate(self.corrections, db.execute("""
+        corrections = db.execute("""
             SELECT changed,subject,target,previous,replacement FROM corrections ORDER BY id DESC
-        """).fetchall())
-        populate(self.conflicts, db.execute("""
+        """).fetchall()
+        populate(self.corrections, [(display_time(changed), subject, target,
+                                    display_correction(previous), display_correction(replacement))
+                                   for changed, subject, target, previous, replacement in corrections])
+        conflicts = db.execute("""
             SELECT fund,day,detected,detail FROM quote_conflicts ORDER BY day DESC,fund
-        """).fetchall())
+        """).fetchall()
+        populate(self.conflicts, [(fund, display_time(day), display_time(detected), detail)
+                                  for fund, day, detected, detail in conflicts])
 
     def transfer(self, suffix, restore):
         file_filter = ("Excel 工作簿 (*.xlsx)" if suffix == "xlsx" else "SQLite 数据库 (*.sqlite3)")
