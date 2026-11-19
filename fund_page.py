@@ -18,7 +18,7 @@ STATE = {"running": "运行中", "paused": "已暂停", "ended": "已终止"}
 STATUS = {"waiting_nav": "等待申购日净值", "waiting_confirmation": "等待份额确认",
           "failed": "未成交（休市或暂停申购）", "filled": "模拟已确认"}
 KINDS = {"initial": "初始持仓", "buy": "买入", "sell": "卖出", "cash": "现金分红", "reinvest": "红利再投资"}
-FUND_SORT_COLUMNS = {1: "name", 5: "value", 6: "unrealized", 9: "unrealized_pct"}
+FUND_SORT_COLUMNS = {1: "name", 5: "value", 6: "unrealized", 7: "daily_profit", 9: "unrealized_pct"}
 EXECUTION_HEADERS = ["计划", "版本", "计划日期", "申购日期", "确认日期", "平台",
                      "状态", "金额", "申购日净值", "费", "确认份额"]
 
@@ -132,10 +132,15 @@ class FundPage(QStackedWidget):
         elif self.sort_column is not None:
             field = FUND_SORT_COLUMNS[self.sort_column]
             available, missing = [], []
-            for pair in records:
-                (missing if getattr(pair[1], field) is None else available).append(pair)
-            available.sort(key=lambda pair: getattr(pair[1], field), reverse=self.sort_descending)
-            records = available + missing
+            for record in records:
+                _, metric, latest = record
+                value = getattr(latest if field == "daily_profit" else metric, field, None)
+                if value is None:
+                    missing.append(record)
+                else:
+                    available.append((value, record))
+            available.sort(key=lambda item: item[0], reverse=self.sort_descending)
+            records = [record for _, record in available] + missing
         keys = [row["code"] for row, _, _ in records]
         populate(self.list, [(row["code"], row["name"], display_time(row["added"]), fmt_shares(metric.shares),
                               fmt(metric.cost), fmt(metric.value), fmt(metric.unrealized),
