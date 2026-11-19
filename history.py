@@ -26,11 +26,25 @@ class Snapshot:
     cumulative: Decimal | None
     cumulative_pct: Decimal | None
     holding_observed: bool
-    opening_balance_added: bool = False
+    daily_profit: Decimal | None = None
 
 
 def ratio(numerator, denominator):
     return numerator * 100 / denominator if numerator is not None and denominator > 0 else None
+
+
+def daily_profit(previous_profits, current_profits, opening_accounts):
+    if previous_profits is None or (opening_accounts and len(opening_accounts) == len(current_profits)):
+        return None
+    result = ZERO
+    for key, after in current_profits.items():
+        if key in opening_accounts:
+            continue
+        before = previous_profits.get(key, ZERO)
+        if before is None or after is None:
+            return None
+        result += after - before
+    return result
 
 
 class History:
@@ -88,23 +102,28 @@ class History:
             index = bisect_right(days, day) - 1
             return (values[index], days[index]) if index >= 0 else (None, None)
 
-        current = date.fromisoformat(start)
+        start_date = date.fromisoformat(start)
+        current = start_date - timedelta(days=1) if start_date > date.min else start_date
         finish = date.fromisoformat(end)
+        previous_profits = None
         while current <= finish:
             day = current.isoformat()
-            holding_observed = opening_balance_added = False
+            holding_observed = False
+            opening_accounts = set()
             while pending and pending[0] <= day:
                 is_current_day = pending[0] == day
                 holding_observed |= is_current_day
                 for event in pending[1]:
                     if is_current_day and event["kind"] == "initial":
-                        opening_balance_added = True
+                        opening_accounts.add((event["fund"], event["platform"]))
                     self.ledger.apply(event, accounts, rules, {})
                 pending = next(groups, None)
             nav, nav_day = quote(fund, day)
             shares = cost = value = invested = proceeds = dividends = realized = ZERO
             unpriced = False
-            for (code, _), account in accounts.items():
+            current_profits = {}
+            for key, account in accounts.items():
+                code, _ = key
                 qty = account.shares
                 shares += qty
                 cost += account.cost
@@ -112,19 +131,24 @@ class History:
                 proceeds += account.proceeds
                 dividends += account.dividends
                 realized += account.realized
-                if qty:
-                    price, price_day = quote(code, day)
-                    holding_observed |= price_day == day
-                    if price is None:
-                        unpriced = True
-                    else:
-                        value += qty * price
-            unrealized = None if unpriced else value - cost
-            cumulative = None if unpriced else value + proceeds + dividends - invested
-            yield Snapshot(day, shares, cost, cost / shares if shares else None, nav, nav_day,
-                           None if unpriced else value, unrealized, ratio(unrealized, cost),
-                           invested, proceeds, dividends, realized, cumulative,
-                           ratio(cumulative, invested - proceeds), holding_observed, opening_balance_added)
+                price, price_day = quote(code, day) if qty else (ZERO, None)
+                holding_observed |= price_day == day
+                if price is None:
+                    unpriced = True
+                    current_profits[key] = None
+                else:
+                    market_value = qty * price
+                    value += market_value
+                    current_profits[key] = market_value + account.proceeds + account.dividends - account.invested
+            if current >= start_date:
+                unrealized = None if unpriced else value - cost
+                cumulative = None if unpriced else value + proceeds + dividends - invested
+                yield Snapshot(day, shares, cost, cost / shares if shares else None, nav, nav_day,
+                               None if unpriced else value, unrealized, ratio(unrealized, cost),
+                               invested, proceeds, dividends, realized, cumulative,
+                               ratio(cumulative, invested - proceeds), holding_observed,
+                               daily_profit(previous_profits, current_profits, opening_accounts))
+            previous_profits = current_profits
             if current == finish:
                 break
             current += timedelta(days=1)
@@ -156,7 +180,7 @@ class History:
                                ("investment_profit", "cumulative")):
                 before, after = getattr(previous, field, None), getattr(current, field)
                 differences[key] = after - before if before is not None and after is not None else None
-            differences["daily_profit"] = None if current.opening_balance_added else differences["investment_profit"]
+            differences["daily_profit"] = current.daily_profit
             yield current, differences
             previous = current
 

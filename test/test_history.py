@@ -50,7 +50,7 @@ class HistoryTests(unittest.TestCase):
         [(_, no_data)] = history.timeline("2026-01-02", "2026-01-02", platform="B")
         self.assertEqual(no_data["investment_profit"], 0)
 
-    def test_daily_profit_skips_opening_balances_in_the_selected_scope(self):
+    def test_daily_profit_skips_only_the_fund_and_platform_opened_that_day(self):
         store = Store(":memory:")
         self.addCleanup(store.db.close)
         Plans(store)
@@ -64,10 +64,17 @@ class HistoryTests(unittest.TestCase):
         ])
         for day, nav in (("2026-01-01", "1"), ("2026-01-02", "1.2"), ("2026-01-03", "1.3")):
             market.manual("000001", day, nav=nav)
-        rows = list(history.timeline("2026-01-01", "2026-01-03", fund="000001"))
-        self.assertEqual([delta["daily_profit"] for _, delta in rows], [None, None, Decimal("2")])
+        store.save_fund("000002", "Other", holdings=[("A", "2026-01-02", 10, 10, 1)])
+        market.manual("000002", "2026-01-02", nav=3)
+        market.manual("000002", "2026-01-03", nav="3.2")
+
+        rows = list(history.timeline("2026-01-01", "2026-01-03"))
+        self.assertEqual([delta["daily_profit"] for _, delta in rows], [None, Decimal("2"), Decimal("4")])
         self.assertTrue(all(row.holding_observed for row, _ in rows))
-        self.assertEqual(history.changes("2026-01-02", fund="000001", platform="A")["daily_profit"], 2)
+        self.assertEqual(history.changes("2026-01-02", fund="000001")["daily_profit"], 2)
+        self.assertEqual(history.changes("2026-01-02", platform="A")["daily_profit"], 2)
+        self.assertIsNone(history.changes("2026-01-02", fund="000002")["daily_profit"])
+        self.assertIsNone(history.changes("2026-01-02", platform="B")["daily_profit"])
 
     def test_correcting_the_opening_date_recalculates_daily_profit(self):
         store = Store(":memory:")
