@@ -79,10 +79,12 @@ class History:
         return min(value, default) if value else default
 
     def series(self, start, end, *, fund=None, platform=None):
-        start, end = day_string(start), day_string(end)
+        """Yield daily snapshots from start, or from the first holding event when start is None."""
+        end = day_string(end)
+        events = self.ledger.events(fund=fund, platform=platform, through=end)
+        start = day_string(start) if start is not None else (events[0]["confirmed"] if events else end)
         if start > end:
             raise ValueError("开始日期必须早于结束日期")
-        events = self.ledger.events(fund=fund, platform=platform, through=end)
         groups = iter(groupby(events, key=lambda row: row["confirmed"]))
         pending = next(groups, None)
         db = self.store.db
