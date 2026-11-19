@@ -3,6 +3,7 @@ from PySide6.QtWidgets import QComboBox, QDialog, QDialogButtonBox, QFormLayout,
 from ui_common import attempt
 
 FREQUENCIES = {"每日": "daily", "每周": "weekly", "每月": "monthly"}
+WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
 
 class PlanForm(QDialog):
@@ -25,7 +26,7 @@ class PlanForm(QDialog):
         day = values.get("day", 1)
         self.frequency = self.add_options("频率", FREQUENCIES, frequency)
         self.weekday = self.add_options(
-            "每周执行日", dict(zip(("周一", "周二", "周三", "周四", "周五", "周六", "周日"), range(1, 8))),
+            "每周执行日", {label: day for day, label in enumerate(WEEKDAYS, 1)},
             day if frequency == "weekly" else 1,
         )
         self.month_day = self.add_options(

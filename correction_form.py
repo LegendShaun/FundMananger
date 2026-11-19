@@ -51,11 +51,11 @@ class CorrectionForm(QDialog):
             self.fee.setText(record["actual_fee"])
         form.addRow("实际申购费（可留空）", self.fee)
 
-        self.result = QComboBox()
-        self.result.addItem("已确认", False)
-        self.result.addItem("未成交", True)
-        self.result.setCurrentIndex(int(bool(record["failed"])))
-        form.addRow("成交结果", self.result)
+        self.trade_result = QComboBox()
+        self.trade_result.addItem("已确认", False)
+        self.trade_result.addItem("未成交", True)
+        self.trade_result.setCurrentIndex(int(bool(record["failed"])))
+        form.addRow("成交结果", self.trade_result)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存")
@@ -160,6 +160,6 @@ class CorrectionForm(QDialog):
                                             ("amount", "actual_nav", "actual_shares", "actual_fee"))
             self.save(dict(platform=self.platform.text().strip(), day=self.day.date().toString(ISO_DATE),
                            confirmed=self.confirmed.date().toString(ISO_DATE), amount=amount, nav=nav,
-                           shares=shares, fee=fee, failed=self.result.currentData()))
+                           shares=shares, fee=fee, failed=self.trade_result.currentData()))
         attempt(self, save, super().accept)
 

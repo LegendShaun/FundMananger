@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QListWidget, Q
 from application import Application, backup_directory, default_db, preferred_db
 from backup import Backups
 from dashboard import Dashboard
+from dca_overview import DcaOverview
 from data_page import DataPage, SettingsPage
 from fund_page import FundPage
 from holding_form import InitialHoldingForm
@@ -66,18 +67,20 @@ class Window(QMainWindow):
         side.addWidget(name)
         self.nav = QListWidget()
         self.nav.setFixedWidth(148)
-        self.nav.addItems(["首页", "基金管理", "数据管理", "系统设置"])
         side.addWidget(self.nav)
         layout.addLayout(side)
         self.stack = QStackedWidget()
         layout.addWidget(self.stack, 1)
         self.dashboard = Dashboard(app)
         self.funds = FundPage(app, self.lookup, self.changed, self.changed_with_quote_refresh, self.lookup_nav)
+        self.dca_overview = DcaOverview(app, self.open_fund_plan, self.funds.detail.correct_record)
         self.data = DataPage(app, self.changed, lambda: self.poll(forced=True), self.busy)
         self.settings = SettingsPage(app, self.changed, self.relocate_database)
-        for page in (self.dashboard, self.funds, self.data, self.settings):
+        for label, page in (("首页", self.dashboard), ("基金管理", self.funds), ("定投总览", self.dca_overview),
+                            ("数据管理", self.data), ("系统设置", self.settings)):
+            self.nav.addItem(label)
             self.stack.addWidget(page)
-        self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
+        self.nav.currentRowChanged.connect(self.select_page)
         self.nav.setCurrentRow(0)
         self.refresh()
         self.timer = QTimer(self)
@@ -86,6 +89,15 @@ class Window(QMainWindow):
         if autostart:
             self.timer.start()
             QTimer.singleShot(0, self.poll)
+
+    def select_page(self, index):
+        self.stack.setCurrentIndex(index)
+        if self.stack.currentWidget() is self.dca_overview:
+            attempt(self, self.dca_overview.refresh)
+
+    def open_fund_plan(self, code):
+        self.nav.setCurrentRow(self.stack.indexOf(self.funds))
+        self.funds.show_detail(code, self.funds.detail.plan_tab)
 
     def busy(self):
         return self.worker is not None
@@ -102,6 +114,8 @@ class Window(QMainWindow):
     def refresh(self):
         self.dashboard.refresh()
         self.funds.refresh()
+        if self.stack.currentWidget() is self.dca_overview:
+            self.dca_overview.refresh()
         self.data.refresh()
         self.settings.refresh()
 
@@ -265,7 +279,7 @@ def main(argv=None):
     if args.database is None and location != default_db() and not location.is_file():
         QMessageBox.critical(None, "数据库不可用", f"找不到已选择的数据库：\n{location}")
         return 1
-    page = 0
+    reopened = False
     while True:
         try:
             app = Application(location)
@@ -274,7 +288,8 @@ def main(argv=None):
             return 1
         try:
             window = Window(app)
-            window.nav.setCurrentRow(page)
+            if reopened:
+                window.nav.setCurrentRow(window.stack.indexOf(window.settings))
             window.show()
             result = qt.exec()
             next_database = window.next_database
@@ -284,7 +299,7 @@ def main(argv=None):
             app.close()
         if next_database is None:
             return result
-        location, page = next_database, 3
+        location, reopened = next_database, True
 
 
 if __name__ == "__main__":

@@ -19,6 +19,8 @@ STATUS = {"waiting_nav": "等待申购日净值", "waiting_confirmation": "等�
           "failed": "未成交（休市或暂停申购）", "filled": "模拟已确认"}
 KINDS = {"initial": "初始持仓", "buy": "买入", "sell": "卖出", "cash": "现金分红", "reinvest": "红利再投资"}
 FUND_SORT_COLUMNS = {1: "name", 5: "value", 6: "unrealized", 7: "unrealized_pct"}
+EXECUTION_HEADERS = ["计划", "版本", "计划日期", "申购日期", "确认日期", "平台",
+                     "状态", "金额", "申购日净值", "费", "确认份额"]
 
 
 def execution_status(row):
@@ -31,6 +33,36 @@ def execution_status(row):
             return "待核实申购状态或限额"
         return "待获取当日申购状态和净值"
     return STATUS[row["status"]] + ("（已修正）" if row["overridden"] else "")
+
+
+def execution_rows(db, fund=None):
+    return db.execute("""
+        SELECT p.fund, f.name fund_name, e.*, o.plan overridden, o.failed, COALESCE(o.day,e.day) actual_day,
+            COALESCE(o.confirmed,o.day,e.confirmed,e.day) actual_confirmation,
+            COALESCE(o.amount,v.amount) amount, COALESCE(o.platform,v.platform) platform,
+            COALESCE(o.nav,e.nav) actual_nav, COALESCE(o.shares,e.shares) actual_shares,
+            COALESCE(o.fee,e.fee) actual_fee, m.nav market_nav, x.day IS NOT NULL AS conflict,
+            v.rate,v.discount,v.fixed_fee
+        FROM plans p JOIN executions e ON p.id=e.plan
+        JOIN funds f ON f.code=p.fund
+        JOIN plan_versions v ON v.plan=e.plan AND v.version=e.version
+        LEFT JOIN execution_overrides o ON o.plan=e.plan AND o.execution_day=e.day
+        LEFT JOIN market_days m ON m.fund=p.fund AND m.day=e.day
+        LEFT JOIN quote_conflicts x ON x.fund=p.fund AND x.day=e.day
+        WHERE (? IS NULL OR p.fund=?) ORDER BY e.day DESC,e.plan DESC
+    """, (fund, fund)).fetchall()
+
+
+def execution_cells(row):
+    completed = row["status"] == "filled" and not row["failed"]
+    purchased = row["status"] != "failed" and not row["failed"]
+    return (
+        row["plan"], row["version"], display_time(row["day"]),
+        display_time(row["actual_day"]) if purchased else None,
+        display_time(row["actual_confirmation"]) if completed else None,
+        row["platform"], execution_status(row), fmt(row["amount"]),
+        fmt(row["actual_nav"], 4), fmt(row["actual_fee"]), fmt(row["actual_shares"], 4),
+    )
 
 
 def toolbar(*widgets):
@@ -229,10 +261,13 @@ class FundPage(QStackedWidget):
     def open_detail(self):
         code = selected(self.list)
         if code:
-            self.detail.code = code
-            self.detail.tabs.setCurrentIndex(0)
-            self.setCurrentIndex(1)
-            attempt(self, self.detail.refresh)
+            self.show_detail(code, self.detail.overview)
+
+    def show_detail(self, code, page):
+        self.detail.code = code
+        self.detail.tabs.setCurrentWidget(page)
+        self.setCurrentIndex(1)
+        attempt(self, self.detail.refresh)
 
     def move(self, offset):
         code = selected(self.list)
@@ -271,14 +306,13 @@ class FundDetail(QWidget):
         self.preview.setWordWrap(True)
         self.execution_summary = QLabel()
         self.execution_summary.setWordWrap(True)
-        plan = self.tab("定投计划", self.plans, button("新建／编辑计划", self.plan),
+        self.plan_tab = self.tab("定投计划", self.plans, button("新建／编辑计划", self.plan),
                         button("暂停", lambda: self.state("paused")), button("恢复", lambda: self.state("running")),
                         button("终止", lambda: self.state("ended")),
                         button("查看模拟定投记录", lambda: self.tabs.setCurrentWidget(self.execution_tab)))
-        plan.layout().addWidget(self.execution_summary)
-        plan.layout().addWidget(self.preview)
-        self.executions = table(["计划", "版本", "计划日期", "申购日期", "确认日期", "平台",
-                                 "状态", "金额", "申购日净值", "费", "确认份额"])
+        self.plan_tab.layout().addWidget(self.execution_summary)
+        self.plan_tab.layout().addWidget(self.preview)
+        self.executions = table(EXECUTION_HEADERS)
         self.execution_tab = self.tab("模拟定投记录", self.executions, button("修正所选模拟成交", self.correct))
         self.transactions = table(["来源", "平台", "类型", "申请日期", "确认日期", "金额", "净值", "份额", "费用"])
         self.tab("交易与分红", self.transactions, *[button(KINDS[kind], lambda _, k=kind: self.trade(k))
@@ -326,33 +360,14 @@ class FundDetail(QWidget):
                         for day, _ in self.app.scheduler.dates(
                             active["plan"], start, start + timedelta(days=100))][:5]
         self.preview.setText("未来计划日期 " + ("、".join(upcoming) if upcoming else "—"))
-        records = self.db.execute("""
-            SELECT e.*, o.plan overridden, o.failed, COALESCE(o.day,e.day) actual_day,
-                COALESCE(o.confirmed,o.day,e.confirmed,e.day) actual_confirmation,
-                COALESCE(o.amount,v.amount) amount, COALESCE(o.platform,v.platform) platform,
-                COALESCE(o.nav,e.nav) actual_nav, COALESCE(o.shares,e.shares) actual_shares,
-                COALESCE(o.fee,e.fee) actual_fee, m.nav market_nav, x.day IS NOT NULL AS conflict,
-                v.rate,v.discount,v.fixed_fee
-            FROM plans p JOIN executions e ON p.id=e.plan
-            JOIN plan_versions v ON v.plan=e.plan AND v.version=e.version
-            LEFT JOIN execution_overrides o ON o.plan=e.plan AND o.execution_day=e.day
-            LEFT JOIN market_days m ON m.fund=p.fund AND m.day=e.day
-            LEFT JOIN quote_conflicts x ON x.fund=p.fund AND x.day=e.day
-            WHERE p.fund=? ORDER BY e.day DESC,e.plan DESC
-        """, (self.code,)).fetchall()
+        records = execution_rows(self.db, self.code)
         day = iso()
         recent = next((row for row in records if row["day"] == day), None)
         state = execution_status(recent) if recent else "今日未安排定投"
         self.execution_summary.setText(f"{display_time(day)} · {state}")
         self.execution_summary.setVisible(bool(versions))
         self.execution_rows = {f'{row["plan"]}/{row["day"]}': row for row in records}
-        populate(self.executions, [(row["plan"], row["version"], display_time(row["day"]),
-                                   display_time(row["actual_day"]) if row["status"] != "failed" and not row["failed"] else None,
-                                   display_time(row["actual_confirmation"])
-                                   if row["status"] == "filled" and not row["failed"] else None,
-                                   row["platform"], execution_status(row), fmt(row["amount"]),
-                                   fmt(row["actual_nav"], 4), fmt(row["actual_fee"]), fmt(row["actual_shares"], 4))
-                                  for row in records], list(self.execution_rows))
+        populate(self.executions, [execution_cells(row) for row in records], list(self.execution_rows))
         events = self.app.ledger.events(fund=self.code)
         populate(self.transactions, [(row["source"], row["platform"], KINDS[row["kind"]],
                                       display_time(row["day"]), display_time(row["confirmed"]),
@@ -422,11 +437,13 @@ class FundDetail(QWidget):
         attempt(self, lambda: self.app.plans.change_state(plan, state), self.changed)
 
     def correct(self):
-        row = self.execution_rows.get(selected(self.executions))
+        self.correct_record(self.execution_rows.get(selected(self.executions)), self)
+
+    def correct_record(self, row, parent):
         if row is None or row["status"] != "filled":
-            QMessageBox.information(self, "模拟成交修正", "请选择一条已模拟成交的记录")
+            QMessageBox.information(parent, "模拟成交修正", "请选择一条已模拟成交的记录")
             return
-        code = self.code
+        code = row["fund"]
 
         def local_nav(day):
             result = self.db.execute("""
@@ -438,7 +455,7 @@ class FundDetail(QWidget):
             return result["nav"] if result else None
 
         dialog = CorrectionForm(
-            self, row, local_nav, lambda day, callback: self.lookup_nav(code, day, callback),
+            parent, row, local_nav, lambda day, callback: self.lookup_nav(code, day, callback),
             lambda entry: self.app.ledger.correct_execution(row["plan"], row["day"], **entry),
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
