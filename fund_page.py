@@ -5,6 +5,7 @@ from PySide6.QtCore import QCollator, QLocale, Qt
 from PySide6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QLabel, QMessageBox,
                                QStackedWidget, QTabWidget, QVBoxLayout, QWidget)
 
+from correction_form import CorrectionForm
 from dashboard import Dashboard
 from fund_catalog import CACHE_NAME, fetch_catalog, read_catalog
 from fund_form import FundForm
@@ -41,7 +42,7 @@ def toolbar(*widgets):
 
 
 class FundPage(QStackedWidget):
-    def __init__(self, app, lookup, on_change, on_quote_refresh):
+    def __init__(self, app, lookup, on_change, on_quote_refresh, lookup_nav):
         super().__init__()
         self.app, self.lookup, self.on_change = app, lookup, on_change
         self.on_quote_refresh = on_quote_refresh
@@ -75,7 +76,7 @@ class FundPage(QStackedWidget):
         ))
         layout.addWidget(self.list)
         self.addWidget(listing)
-        self.detail = FundDetail(app, self.changed, on_quote_refresh)
+        self.detail = FundDetail(app, self.changed, on_quote_refresh, lookup_nav)
         self.detail.back.clicked.connect(lambda: self.setCurrentIndex(0))
         self.addWidget(self.detail)
 
@@ -250,9 +251,10 @@ class FundPage(QStackedWidget):
 
 
 class FundDetail(QWidget):
-    def __init__(self, app, changed, plan_saved):
+    def __init__(self, app, changed, plan_saved, lookup_nav):
         super().__init__()
         self.app, self.changed, self.plan_saved = app, changed, plan_saved
+        self.lookup_nav = lookup_nav
         self.db, self.code = app.store.db, None
         layout = QVBoxLayout(self)
         self.back, self.title = button("返回基金列表", lambda: None), QLabel()
@@ -329,7 +331,8 @@ class FundDetail(QWidget):
                 COALESCE(o.confirmed,o.day,e.confirmed,e.day) actual_confirmation,
                 COALESCE(o.amount,v.amount) amount, COALESCE(o.platform,v.platform) platform,
                 COALESCE(o.nav,e.nav) actual_nav, COALESCE(o.shares,e.shares) actual_shares,
-                COALESCE(o.fee,e.fee) actual_fee, m.nav market_nav, x.day IS NOT NULL AS conflict
+                COALESCE(o.fee,e.fee) actual_fee, m.nav market_nav, x.day IS NOT NULL AS conflict,
+                v.rate,v.discount,v.fixed_fee
             FROM plans p JOIN executions e ON p.id=e.plan
             JOIN plan_versions v ON v.plan=e.plan AND v.version=e.version
             LEFT JOIN execution_overrides o ON o.plan=e.plan AND o.execution_day=e.day
@@ -423,14 +426,24 @@ class FundDetail(QWidget):
         if row is None or row["status"] != "filled":
             QMessageBox.information(self, "模拟成交修正", "请选择一条已模拟成交的记录")
             return
-        entry = fields(self, "修正模拟成交", [("platform", "实际平台", row["platform"]),
-                       ("day", "实际申购日期", row["actual_day"]),
-                       ("confirmed", "实际确认日期", row["actual_confirmation"]), ("amount", "实际投入", row["amount"]),
-                       ("nav", "申购日单位净值", row["actual_nav"]), ("shares", "确认份额", row["actual_shares"]),
-                       ("fee", "实际申购费", row["actual_fee"]), ("failed", "成交结果",
-                        {"失败": True, "成交": False} if row["failed"] else {"成交": False, "失败": True})])
-        if entry:
-            attempt(self, lambda: self.app.ledger.correct_execution(row["plan"], row["day"], **entry), self.changed)
+        code = self.code
+
+        def local_nav(day):
+            result = self.db.execute("""
+                SELECT m.nav FROM market_days m
+                WHERE m.fund=? AND m.day=? AND NOT EXISTS (
+                    SELECT 1 FROM quote_conflicts c WHERE c.fund=m.fund AND c.day=m.day
+                )
+            """, (code, day)).fetchone()
+            return result["nav"] if result else None
+
+        dialog = CorrectionForm(
+            self, row, local_nav, lambda day, callback: self.lookup_nav(code, day, callback),
+            lambda entry: self.app.ledger.correct_execution(row["plan"], row["day"], **entry),
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.changed()
+        dialog.deleteLater()
 
     def trade(self, kind):
         specs = [("platform", "平台", ""), ("day", "申请／分红日期", iso()),

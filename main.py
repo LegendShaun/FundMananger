@@ -15,7 +15,7 @@ from dashboard import Dashboard
 from data_page import DataPage, SettingsPage
 from fund_page import FundPage
 from holding_form import InitialHoldingForm
-from market import Eastmoney, EastmoneyArchive, JsonSource
+from market import Eastmoney, EastmoneyArchive, JsonSource, Market
 from scheduler import CHINA, today
 from ui_common import Work, attempt
 
@@ -72,7 +72,7 @@ class Window(QMainWindow):
         self.stack = QStackedWidget()
         layout.addWidget(self.stack, 1)
         self.dashboard = Dashboard(app)
-        self.funds = FundPage(app, self.lookup, self.changed, self.changed_with_quote_refresh)
+        self.funds = FundPage(app, self.lookup, self.changed, self.changed_with_quote_refresh, self.lookup_nav)
         self.data = DataPage(app, self.changed, lambda: self.poll(forced=True), self.busy)
         self.settings = SettingsPage(app, self.changed, self.relocate_database)
         for page in (self.dashboard, self.funds, self.data, self.settings):
@@ -162,6 +162,12 @@ class Window(QMainWindow):
 
         if self.start_work(task, done):
             self.statusBar().showMessage("正在查询基金档案…", 5000)
+
+    def lookup_nav(self, code, day, callback):
+        if self.busy():
+            return False
+        active = sources(self.app.settings())
+        return self.start_work(lambda: Market.lookup_nav(code, day, active), callback)
 
     def poll(self, forced=False, *, codes=None):
         if self.next_database is not None:
