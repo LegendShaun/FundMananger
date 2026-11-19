@@ -1,15 +1,17 @@
 from calendar import monthrange
-from datetime import date
+from datetime import date, datetime, time, timedelta
+from math import ceil
 
-from PySide6.QtCore import QDate, QPointF, Qt
+from PySide6.QtCore import QDate, QPointF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (QComboBox, QGridLayout,
                                QLabel, QTabWidget, QVBoxLayout, QWidget)
 
-from scheduler import today
+from scheduler import CHINA, today
 from ui_common import ISO_DATE, attempt, button, date_editor, display_time, fmt, populate, table
 
 COLORS = ("#54dfc0", "#78a6ff", "#f6bb79", "#be9fff", "#ed95ac")
+DAILY_PROFIT_RELEASE = time(22)
 DAILY_PROFIT_HINT = "当日收益 = 收益估值变化（QDII 采用前一日净值，其他基金采用当日净值） − 当天确认的买入投入（含定投）＋ 当天赎回净额 ＋ 当天现金分红。初始持仓仅跳过对应基金和平台的当日收益。"
 
 
@@ -93,6 +95,11 @@ class Dashboard(QWidget):
         self.start = date_editor(months_ago(today(), 1).isoformat())
         self.end = date_editor()
         self.metrics = {}
+        if not detail:
+            self.profit_release_timer = QTimer(self)
+            self.profit_release_timer.setTimerType(Qt.TimerType.PreciseTimer)
+            self.profit_release_timer.setSingleShot(True)
+            self.profit_release_timer.timeout.connect(lambda: attempt(self, self.render))
         layout = QVBoxLayout(self)
         controls = QGridLayout()
         for i, (label, widget) in enumerate((("基金", self.fund), ("平台", self.platform),
@@ -173,7 +180,16 @@ class Dashboard(QWidget):
 
     def render(self):
         period = self.period.currentData()
-        last = today()
+        now = datetime.now(CHINA)
+        last = now.date()
+        last_profit_day = last
+        if not self.detail:
+            release = datetime.combine(last, DAILY_PROFIT_RELEASE, CHINA)
+            if now < release:
+                last_profit_day -= timedelta(days=1)
+            else:
+                release += timedelta(days=1)
+            self.profit_release_timer.start(ceil((release - now).total_seconds() * 1000))
         if period == -1:
             start, end = (item.date().toString(ISO_DATE) for item in (self.start, self.end))
             if end > last.isoformat():
@@ -186,7 +202,9 @@ class Dashboard(QWidget):
         filters = dict(fund=self.fund.currentData(), platform=self.platform.currentData())
         timeline = list(self.app.history.timeline(start, end, **filters))
         row, changes = timeline[-1]
-        observed = [(sample, delta) for sample, delta in timeline if sample.daily_profit_observed]
+        last_profit_date = last_profit_day.isoformat()
+        observed = [(sample, delta) for sample, delta in timeline
+                    if sample.daily_profit_observed and sample.day <= last_profit_date]
         daily_profit = None
         caption = self.daily_profit_label
         if observed:
