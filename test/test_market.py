@@ -42,7 +42,8 @@ class MarketTests(unittest.TestCase):
         errors = market.refresh("000001", day, day, [Source("A", "2"), Source("B", "3")])
         self.assertEqual(len(errors), 1)
         self.assertEqual(simulation.check(plan, day, 1), "pending")
-        market.manual("000001", day, nav="2", opened=True)
+        market.manual("000001", day, nav="2")
+        simulation.record_market_day("000001", day, subscription_open=True)
         self.assertEqual(simulation.check(plan, day, 1), "filled")
         market.manual("000001", day, nav="2.5")
         self.assertEqual(ledger.replay()[0][("000001", "A")].shares, Decimal(40))
@@ -173,6 +174,44 @@ class MarketTests(unittest.TestCase):
             self.assertEqual(len(app.market.update_all([public], end=end, direct_sources=plan_sources(db))), 1)
         self.assertEqual(app.market.metadata(db, code, day)["nav_source"], EFundsDirect.name)
         self.assertEqual(db.execute("SELECT source FROM subscription_rules").fetchone()[0], EFundsDirect.name)
+
+    def test_announcement_takes_priority_over_legacy_manual_status_and_generic_sources(self):
+        app = Application(":memory:")
+        self.addCleanup(app.close)
+        code, platform = "009051", "易方达e钱包"
+        day, following = "2026-11-18", "2026-11-19"
+        app.store.save_fund(code, code)
+        plan = app.plans.save(code, start_day=day, platform=platform, amount=100, confirmation_days=1)
+        with app.store.write() as db:
+            app.market.save(db, code, day, "2", False, "历史净值", "手动", None)
+            app.market.save(db, code, following, None, True, None, "手动", None)
+        self.assertEqual(app.simulation.check(plan, day, 1), "pending")
+
+        direct, = plan_sources(db)[code]
+        public = Source("通用行情", "2")
+        other = Source("备用行情", "2")
+        notice = Feed(direct.name, [], purchase_rules=[
+            PurchaseRule(code, date_text, platform, "limited", "100", announcement=True)
+            for date_text in (day, following)
+        ])
+        rival = Feed(other.name, [Quote(code, day, "2", False)],
+                     purchase_rules=[PurchaseRule(code, day, platform, "closed")])
+        with patch.object(direct, "fetch", return_value=notice), patch.object(other, "fetch", return_value=rival):
+            errors = app.market.refresh(code, day, following, [other], direct=[direct])
+        self.assertFalse(errors)
+        self.assertEqual(app.simulation.check(plan, day, 1, through=following), "waiting_confirmation")
+
+        generic = Feed(public.name, [Quote(code, day, "2", True)])
+        with patch.object(direct, "fetch", return_value=Feed(direct.name, [])), patch.object(
+            public, "fetch", return_value=generic
+        ), patch.object(other, "fetch", return_value=rival):
+            errors = app.market.refresh(code, day, day, [public, other], direct=[direct])
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM quote_conflicts").fetchone()[0], 0)
+        self.assertEqual(db.execute("SELECT source FROM subscription_rules WHERE day=?", (day,)).fetchone()[0],
+                         f"{direct.name}公告")
+        app.simulation.record_market_day(code, following, nav=3)
+        self.assertEqual(app.simulation.check(plan, day, 1, through=following), "filled")
 
     def test_dacheng_direct_limit_is_saved_for_the_query_day_only(self):
         app = Application(":memory:")

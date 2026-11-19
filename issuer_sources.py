@@ -1,10 +1,11 @@
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from html import unescape
 import json
 import re
 from urllib.parse import urlencode, urljoin, urlsplit
 
+from exchange_calendar import exchange_closed
 from market import Feed, PurchaseRule, Quote, download, download_bytes, public_pdf_text
 
 
@@ -37,7 +38,7 @@ class ChinaAmcDirect:
         rules = []
         if quotes:
             effective, limit = self.latest_limit(code, end)
-            rules = [PurchaseRule(code, q.day, self.platform, "limited", limit, observed_only=True)
+            rules = [PurchaseRule(code, q.day, self.platform, "limited", limit, observed_only=True, announcement=True)
                      for q in quotes if q.day >= effective]
         return Feed(self.name, quotes, purchase_rules=rules)
 
@@ -91,7 +92,7 @@ class SouthernDirect:
         if not stamp:
             raise ValueError("未识别到南方官网状态日期")
         day = date(*(int(value) for value in stamp.groups())).isoformat()
-        if not start <= day <= end:
+        if day < start:
             return Feed(self.name, [])
         row = next((item for item in data["fundlist"] if item.get("fundCode") == code), None)
         if row is None:
@@ -101,12 +102,28 @@ class SouthernDirect:
             rule = PurchaseRule(code, day, self.platform, "closed", observed_only=True)
         elif subscription == scheduled == "1":
             remark = row.get("remark") or ""
+            notice = re.search(
+                r"自(20\d{2})年(\d{1,2})月(\d{1,2})日(?:起|开始)[^。；]*"
+                r"申购[^。；]*(?:定投|定期定额)[^。；]*限额(?:调整|设置)?为\s*" + MONEY, remark,
+            )
+            if notice:
+                year, month, day_of_month, amount, unit = notice.groups()
+                effective = date(int(year), int(month), int(day_of_month))
+                first = max(date.fromisoformat(start), effective)
+                last = date.fromisoformat(min(day, end))
+                if first <= last:
+                    cap = yuan(amount, unit)
+                    days = (first + timedelta(days=offset) for offset in range((last - first).days + 1))
+                    return Feed(self.name, [], purchase_rules=[
+                        PurchaseRule(code, eligible.isoformat(), self.platform, "limited", cap, announcement=True)
+                        for eligible in days if not exchange_closed(eligible)
+                    ])
             cap = re.search(r"限额(?:调整|设置)?为\s*" + MONEY, remark)
             state = "limited" if "限额" in remark or "大额申购" in remark else "open"
             rule = PurchaseRule(code, day, self.platform, state, yuan(*cap.groups()) if cap else None, observed_only=True)
         else:
             return Feed(self.name, [])
-        return Feed(self.name, [], purchase_rules=[rule])
+        return Feed(self.name, [], purchase_rules=[rule] if day <= end else [])
 
 
 class EFundsDirect:

@@ -55,9 +55,12 @@ def execution_rows(db, fund=None):
             COALESCE(o.nav,e.nav) actual_nav, COALESCE(o.shares,e.shares) actual_shares,
             COALESCE(o.fee,e.fee) actual_fee, m.nav market_nav, x.day IS NOT NULL AS conflict,
             h.state history_state, r.state channel_state,
-            h.source history_source, r.source channel_source, s.status_source,
-            CASE WHEN r.observed_only=0 OR r.state=COALESCE(h.state, CASE m.subscription_open
-                WHEN 1 THEN 'open' WHEN 0 THEN 'closed' END) THEN r.daily_limit END AS channel_limit,
+            h.source history_source, r.source channel_source,
+            NULLIF(s.status_source,'手动') status_source,
+            CASE WHEN r.observed_only=0 OR r.state=COALESCE(h.state,
+                CASE WHEN s.status_source IS NOT '手动' THEN
+                    CASE m.subscription_open WHEN 1 THEN 'open' WHEN 0 THEN 'closed' END
+                END) THEN r.daily_limit END AS channel_limit,
             v.rate,v.discount,v.fixed_fee
         FROM plans p JOIN executions e ON p.id=e.plan
         JOIN funds f ON f.code=p.fund
@@ -80,11 +83,9 @@ def execution_cells(row):
     nav = row["actual_nav"]
     if row["status"] in {"pending", "waiting_nav", "waiting_confirmation"}:
         nav = None if row["conflict"] else row["market_nav"] or nav
-    rule_source = row["status_source"]
-    if rule_source != "手动":
-        rule_source = row["channel_source"]
-        if rule_source is None and direct_source(row["fund"], row["platform"]) is None:
-            rule_source = row["history_source"] or row["status_source"]
+    rule_source = row["channel_source"]
+    if rule_source is None and direct_source(row["fund"], row["platform"]) is None:
+        rule_source = row["history_source"] or row["status_source"]
     return (
         row["plan"], row["version"], display_time(row["day"]),
         display_time(row["actual_day"]) if purchased else None,
@@ -361,7 +362,7 @@ class FundDetail(QWidget):
                                 "分红金额", "到账／再投资", "净值", "新增份额"])
         self.tab("分红明细", self.dividends)
         self.quotes = table(["日期", "单位净值", "申购状态", "公开平台状态及限额", "净值来源", "状态来源", "公布时间", "最后更新", "状态"])
-        self.tab("历史净值", self.quotes, button("手动录入／修正", self.quote),
+        self.tab("历史净值", self.quotes, button("修正净值", self.quote),
                  button("交易日规则", self.calendar))
 
     def tab(self, label, grid, *actions):
@@ -444,9 +445,12 @@ class FundDetail(QWidget):
                 state += " · 金额待核实"
             if rule["observed_only"]:
                 scope += "（查询）"
-            purchase_rules.setdefault(rule["day"], []).append(f"{scope} {state}")
+            source = f' · {rule["source"]}' if rule["platform"] else ""
+            purchase_rules.setdefault(rule["day"], []).append(f"{scope} {state}{source}")
         quotes = self.db.execute("""
-            SELECT days.day, m.nav,m.subscription_open,s.nav_source,s.status_source,s.published,s.updated,c.detail
+            SELECT days.day, m.nav,s.nav_source,s.published,s.updated,c.detail,
+                CASE WHEN s.status_source IS NOT '手动' THEN m.subscription_open END subscription_open,
+                NULLIF(s.status_source,'手动') status_source
             FROM (SELECT day FROM market_days WHERE fund=? UNION SELECT day FROM quote_conflicts WHERE fund=?
                   UNION SELECT day FROM subscription_rules WHERE fund=?) days
             LEFT JOIN market_days m ON m.fund=? AND m.day=days.day
@@ -606,9 +610,7 @@ class FundDetail(QWidget):
     def quote(self):
         day = selected(self.quotes) or iso()
         row = self.app.market.metadata(self.db, self.code, day)
-        entry = fields(self, "手动净值／申购状态", [("day", "交易日期", day),
-                       ("nav", "单位净值（可留空）", row["nav"] if row else ""),
-                       ("opened", "申购状态", {"保留": None, "开放申购": True, "不开放／非交易日": False})])
+        entry = fields(self, "修正净值", [("day", "交易日期", day),
+                       ("nav", "单位净值", row["nav"] if row else "")])
         if entry:
-            entry["nav"] = entry["nav"] or None
             attempt(self, lambda: self.app.market.manual(self.code, **entry), self.changed)

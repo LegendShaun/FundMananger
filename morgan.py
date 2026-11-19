@@ -41,7 +41,7 @@ class MorganDirect:
             effective, limit = self.read_limit(url)
             for day in sorted(open_days):
                 if day >= max(notice_day, effective):
-                    purchase_rules.append(PurchaseRule(code, day, self.platform, "limited", limit))
+                    purchase_rules.append(PurchaseRule(code, day, self.platform, "limited", limit, announcement=True))
         return Feed(self.name, quotes, name_of_fund="摩根标普500指数(QDII)人民币A",
                     kind="指数型-海外股票", purchase_rules=purchase_rules)
 

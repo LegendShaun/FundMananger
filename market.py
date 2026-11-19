@@ -40,6 +40,7 @@ class PurchaseRule:
     state: str
     daily_limit: str | None = None
     observed_only: bool = False
+    announcement: bool = False
 
 
 @dataclass
@@ -216,11 +217,6 @@ class Market:
         self.ledger = ledger
         self.store = ledger.store
         self.store.db.executescript("""
-            CREATE TABLE IF NOT EXISTS quote_sources (
-                fund TEXT NOT NULL, day TEXT NOT NULL, nav_source TEXT, status_source TEXT,
-                published TEXT, updated TEXT NOT NULL, PRIMARY KEY(fund,day),
-                FOREIGN KEY(fund,day) REFERENCES market_days(fund,day)
-            );
             CREATE TABLE IF NOT EXISTS quote_conflicts (
                 fund TEXT NOT NULL REFERENCES funds(code), day TEXT NOT NULL,
                 detail TEXT NOT NULL, detected TEXT NOT NULL, PRIMARY KEY(fund,day)
@@ -256,18 +252,20 @@ class Market:
                     or rule.state not in {"open", "closed", "limited"}
                     or (limit is not None and (limit <= 0 or rule.state != "limited"))):
                 raise ValueError("申购状态或限额无效")
-            rules[key] = (rule.state, str(limit.normalize()) if limit is not None else None, rule.observed_only)
+            rules[key] = (rule.state, str(limit.normalize()) if limit is not None else None,
+                          rule.observed_only, rule.announcement)
         return rules
 
     @staticmethod
-    def save_purchase_rule(db, code, day, platform, state, limit, source, *, observed_only=False):
+    def save_purchase_rule(db, code, day, platform, state, limit, source, *,
+                           observed_only=False, announcement=False):
         db.execute("""
             INSERT INTO subscription_rules VALUES (?,?,?,?,?,?,?)
             ON CONFLICT(fund,day,platform) DO UPDATE SET
                 state=excluded.state,daily_limit=excluded.daily_limit,source=excluded.source,
                 observed_only=excluded.observed_only
-            WHERE subscription_rules.observed_only=1 OR excluded.observed_only=0
-        """, (code, day, platform, state, limit, source, int(observed_only)))
+            WHERE subscription_rules.observed_only=1 OR excluded.observed_only=0 OR ?
+        """, (code, day, platform, state, limit, source, int(observed_only), announcement))
 
     @classmethod
     def lookup_nav(cls, code, day, sources):
@@ -298,9 +296,11 @@ class Market:
                 if is_direct and any(key[2] != source.platform for key in rules):
                     raise ValueError("官网来源返回了不匹配的申购平台")
                 feeds.append((feed.name, records, is_direct))
-                for key, (state, limit, observed_only) in rules.items():
-                    priority = (observed_only, not is_direct)
-                    purchase_rules.setdefault(key, {}).setdefault(priority, {})[(state, limit)] = feed.name
+                for key, (state, limit, observed_only, announcement) in rules.items():
+                    announcement = is_direct and announcement
+                    priority = (not announcement, observed_only, not is_direct)
+                    label = f"{feed.name}公告" if announcement else feed.name
+                    purchase_rules.setdefault(key, {}).setdefault(priority, {})[(state, limit)] = label
             except (OSError, ValueError, TypeError, AttributeError, KeyError, DecimalException) as error:
                 errors.append(f"{source.name}: {error}")
         with self.store.write() as db:
@@ -316,14 +316,21 @@ class Market:
                 cached_direct_nav = old and old["nav"] is not None and old["nav_source"] in direct_names
                 if direct_navs or cached_direct_nav:
                     navs = direct_navs
-                conflict = (len({Decimal(item.nav) for _, item in navs}) > 1
-                            or len({item.open for _, item in statuses}) > 1
-                            or bool(old and old["nav"] is not None and old["nav_source"] != "手动"
-                                    and (not direct_navs or cached_direct_nav)
-                                    and any(Decimal(item.nav) != Decimal(old["nav"]) for _, item in navs))
-                            or bool(old and old["subscription_open"] is not None and old["status_source"] != "手动"
-                                    and any(item.open != bool(old["subscription_open"]) for _, item in statuses)))
-                if conflict:
+                status_conflict = (len({item.open for _, item in statuses}) > 1
+                                   or bool(old and old["subscription_open"] is not None
+                                           and old["status_source"] != "手动"
+                                           and any(item.open != bool(old["subscription_open"]) for _, item in statuses)))
+                if status_conflict:
+                    # Fund-level status conflicts do not invalidate NAV or platform announcements.
+                    db.execute("UPDATE market_days SET subscription_open=NULL WHERE fund=? AND day=?", (code, day))
+                    db.execute("UPDATE quote_sources SET status_source=NULL WHERE fund=? AND day=?", (code, day))
+                    statuses = []
+                    errors.append(f"{code} / {day} 通用申购状态来源不一致")
+                nav_conflict = (len({Decimal(item.nav) for _, item in navs}) > 1
+                                or bool(old and old["nav"] is not None and old["nav_source"] != "手动"
+                                        and (not direct_navs or cached_direct_nav)
+                                        and any(Decimal(item.nav) != Decimal(old["nav"]) for _, item in navs)))
+                if nav_conflict:
                     detail = json.dumps([(name, item.nav, item.open) for name, item, _ in observations],
                                         ensure_ascii=False)
                     db.execute("INSERT OR REPLACE INTO quote_conflicts VALUES (?,?,?,?)",
@@ -337,22 +344,28 @@ class Market:
                 db.execute("DELETE FROM quote_conflicts WHERE fund=? AND day=?", (code, day))
             for key, candidates in purchase_rules.items():
                 priority = min(candidates)
-                observed_only, from_other_source = priority
+                no_announcement, observed_only, _ = priority
                 direct_name = direct_by_platform.get(key[2])
-                if from_other_source and direct_name:
-                    cached_direct = db.execute("""
-                        SELECT 1 FROM subscription_rules WHERE fund=? AND day=? AND platform=?
-                        AND source=? AND observed_only<=?
-                    """, (*key, direct_name, observed_only)).fetchone()
-                    if cached_direct:
-                        continue
+                if direct_name:
+                    cached = db.execute("""
+                        SELECT source,observed_only FROM subscription_rules WHERE fund=? AND day=? AND platform=?
+                    """, key).fetchone()
+                    if cached:
+                        cached_announcement = cached["source"] in {
+                            f"{direct_name}公告", f'{direct_name.removesuffix("官网")}公告及交易日安排',
+                        }
+                        cached_priority = (not cached_announcement, cached["observed_only"],
+                                           cached["source"] != direct_name and not cached_announcement)
+                        if cached_priority < priority:
+                            continue
                 comparable = candidates[priority]
                 if len(comparable) > 1:
                     db.execute("DELETE FROM subscription_rules WHERE fund=? AND day=? AND platform=?", key)
                     errors.append(f"{code} / {key[1]} 申购规则来源不一致")
                     continue
                 ((state, limit), source), = comparable.items()
-                self.save_purchase_rule(db, *key, state, limit, source, observed_only=observed_only)
+                self.save_purchase_rule(db, *key, state, limit, source, observed_only=observed_only,
+                                        announcement=not no_announcement)
         return errors
 
     @staticmethod
@@ -372,7 +385,7 @@ class Market:
         if previous:
             if nav is None or (previous["nav_source"] == "手动" and nav_source != "手动"):
                 nav, nav_source, published = previous["nav"], previous["nav_source"], previous["published"]
-            if opened is None or (previous["status_source"] == "手动" and status_source != "手动"):
+            if opened is None:
                 opened, status_source = previous["subscription_open"], previous["status_source"]
         db.execute("""
             INSERT INTO market_days VALUES (?,?,?,?) ON CONFLICT(fund,day) DO UPDATE
@@ -386,17 +399,15 @@ class Market:
             published=excluded.published,updated=excluded.updated
         """, (code, day, nav_source, status_source, published, self.now()))
 
-    def manual(self, code, day, *, nav=None, opened=None):
+    def manual(self, code, day, *, nav):
+        if nav in ("", None):
+            raise ValueError("请输入单位净值")
         today_string = today().isoformat()
-        quote = self.validated(Feed("手动", [Quote(code, day_string(day), nav, opened)]),
+        quote = self.validated(Feed("手动", [Quote(code, day_string(day), nav)]),
                                code, "0001-01-01", today_string)[day_string(day)]
-        if nav is None and opened is None:
-            raise ValueError("请输入单位净值或申购状态")
         with self.store.write() as db:
             old = self.metadata(db, code, quote.day)
-            self.save(db, code, quote.day, quote.nav, quote.open,
-                      "手动" if nav is not None else None,
-                      "手动" if opened is not None else None, None)
+            self.save(db, code, quote.day, quote.nav, None, "手动", None, None)
             if quote.nav is not None:
                 fills = db.execute("""
                     SELECT e.*,v.amount,v.rate,v.discount,v.fixed_fee FROM executions e

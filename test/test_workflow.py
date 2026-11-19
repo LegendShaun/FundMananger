@@ -31,7 +31,8 @@ class WorkflowTests(unittest.TestCase):
 
             app = Application(path)
             try:
-                app.market.manual("000001", day, nav="2", opened=True)
+                app.market.manual("000001", day, nav="2")
+                app.simulation.record_market_day("000001", day, subscription_open=True)
                 self.assertEqual(list(app.scheduler.run(date.fromisoformat(day)).values()), ["filled"])
                 app.history.rebuild(day)
                 self.assertEqual(len(app.scheduler.run(date.fromisoformat(day))), 0)

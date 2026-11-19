@@ -65,6 +65,11 @@ class Simulation:
                 subscription_open INTEGER CHECK(subscription_open IN (0,1)),
                 nav TEXT, PRIMARY KEY(fund,day)
             );
+            CREATE TABLE IF NOT EXISTS quote_sources (
+                fund TEXT NOT NULL, day TEXT NOT NULL, nav_source TEXT, status_source TEXT,
+                published TEXT, updated TEXT NOT NULL, PRIMARY KEY(fund,day),
+                FOREIGN KEY(fund,day) REFERENCES market_days(fund,day)
+            );
             CREATE TABLE IF NOT EXISTS subscription_rules (
                 fund TEXT NOT NULL REFERENCES funds(code) ON DELETE CASCADE,
                 day TEXT NOT NULL, platform TEXT NOT NULL,
@@ -113,12 +118,14 @@ class Simulation:
     def confirmation_day(db, fund, day, through, delay):
         if delay == 0:
             return day
+        # An effective announcement sets terms but does not show that a later trading day has elapsed.
         observed = db.execute("""
-            SELECT day FROM market_days WHERE fund=? AND day>? AND day<=?
-                AND (nav IS NOT NULL OR subscription_open=1)
+            SELECT m.day FROM market_days m LEFT JOIN quote_sources s USING(fund,day)
+            WHERE m.fund=? AND m.day>? AND m.day<=?
+                AND (m.nav IS NOT NULL OR (m.subscription_open=1 AND s.status_source IS NOT '手动'))
             UNION
             SELECT day FROM subscription_rules WHERE fund=? AND day>? AND day<=?
-                AND observed_only=0 AND state IN ('open','limited')
+                AND observed_only=0 AND state IN ('open','limited') AND source NOT LIKE '%官网公告'
             ORDER BY day LIMIT 1 OFFSET ?
         """, (fund, day, through, fund, day, through, delay - 1)).fetchone()
         return observed["day"] if observed else None
@@ -141,13 +148,6 @@ class Simulation:
     def subscription_open(self, db, terms, day):
         fund, platform = terms["fund"], terms["platform"]
         explicit = terms["subscription_open"]
-        if explicit is not None and db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='quote_sources'"
-        ).fetchone() and db.execute("""
-            SELECT 1 FROM quote_sources WHERE fund=? AND day=? AND status_source='手动'
-        """, (fund, day)).fetchone():
-            return explicit
-
         rules = {row["platform"]: row for row in db.execute("""
             SELECT * FROM subscription_rules WHERE fund=? AND day=? AND platform IN ('',?)
         """, (fund, day, platform))}
@@ -186,9 +186,11 @@ class Simulation:
             if previous and previous["status"] in ("filled", "failed"):
                 return previous["status"]
             terms = db.execute("""
-                SELECT v.*, p.fund, m.subscription_open, m.nav FROM plan_versions v
-                JOIN plans p ON p.id=v.plan
+                SELECT v.*, p.fund, m.nav,
+                    CASE WHEN s.status_source IS NOT '手动' THEN m.subscription_open END subscription_open
+                FROM plan_versions v JOIN plans p ON p.id=v.plan
                 LEFT JOIN market_days m ON m.fund=p.fund AND m.day=?
+                LEFT JOIN quote_sources s ON s.fund=m.fund AND s.day=m.day
                 WHERE v.plan=? AND v.version=?
             """, (application_day, plan, version)).fetchone()
             if terms is None:

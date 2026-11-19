@@ -42,6 +42,17 @@ class IssuerSourcesTests(unittest.TestCase):
         self.assertEqual((rule.day, rule.state, Decimal(rule.daily_limit), rule.observed_only),
                          ("2026-11-20", "limited", Decimal(1000), True))
 
+    def test_southern_announcement_uses_effective_date_and_trading_days(self):
+        api = {"code": "ETS-5BP00000", "data": {"currentDate": "2026年11月20日", "fundlist": [
+            {"fundCode": "019700", "sgStatus": "1", "dtStatus": 1,
+             "remark": "自2026年11月13日起，本基金各类份额的大额申购（含定投和转换转入）业务限额调整为1000元。"}
+        ]}}
+        with patch("issuer_sources.download_bytes", return_value=json.dumps(api).encode()):
+            feed = SouthernDirect().fetch("019700", "2026-11-12", "2026-11-17")
+        self.assertEqual([rule.day for rule in feed.purchase_rules], ["2026-11-13", "2026-11-16", "2026-11-17"])
+        self.assertTrue(all(rule.announcement and not rule.observed_only and Decimal(rule.daily_limit) == 1000
+                            for rule in feed.purchase_rules))
+
     def test_chinaamc_keeps_the_notice_effective_date_and_requires_dated_status(self):
         app = Application(":memory:")
         self.addCleanup(app.close)
