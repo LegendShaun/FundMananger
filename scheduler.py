@@ -1,8 +1,6 @@
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 
-from dca import schedule
-
-CHINA = timezone(timedelta(hours=8))
+from dca import CHINA, schedule
 
 
 def today():
@@ -45,28 +43,29 @@ class Scheduler:
                     yield current, version["version"]
             current += timedelta(days=1)
 
-    def run(self, through=None):
+    def run(self, through=None, *, plan_id=None):
         through = through or today()
         statuses = {}
         plans = self.db.execute("""
             SELECT p.*,f.archived
             FROM plans p JOIN funds f ON f.code=p.fund
-        """).fetchall()
+            WHERE (? IS NULL OR p.id=?)
+        """, (plan_id, plan_id)).fetchall()
         for plan in plans:
-            plan_id = plan["id"]
+            current_plan = plan["id"]
             previous = {date.fromisoformat(row["day"]): row for row in self.db.execute(
-                "SELECT day,status,version,application_day FROM executions WHERE plan=? AND day<=?", (plan_id, through.isoformat()))}
+                "SELECT day,status,version,application_day FROM executions WHERE plan=? AND day<=?", (current_plan, through.isoformat()))}
             if plan["archived"]:
                 continue
-            for day, version in self.dates(plan_id, local_day(plan["created"]), through):
+            for day, version in self.dates(current_plan, local_day(plan["created"]), through):
                 if day not in previous:
-                    statuses[(plan_id, day)] = self.simulation.check(
-                        plan_id, day.isoformat(), version, known_closed=self.is_closed(plan["fund"], day), through=through)
+                    statuses[(current_plan, day)] = self.simulation.check(
+                        current_plan, day.isoformat(), version, known_closed=self.is_closed(plan["fund"], day), through=through)
             for day, record in previous.items():
                 if record["status"] in {"pending", "waiting_nav", "waiting_confirmation"}:
                     application_day = date.fromisoformat(record["application_day"]) if record["application_day"] else day
                     if application_day <= through:
-                        statuses[(plan_id, day)] = self.simulation.check(
-                            plan_id, day.isoformat(), record["version"],
+                        statuses[(current_plan, day)] = self.simulation.check(
+                            current_plan, day.isoformat(), record["version"],
                             known_closed=self.is_closed(plan["fund"], application_day), through=through)
         return statuses

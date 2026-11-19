@@ -1,7 +1,14 @@
 from calendar import monthrange
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 from fund_store import decimal
+
+
+CHINA = timezone(timedelta(hours=8))
+
+
+def start_timestamp(day):
+    return datetime.combine(date.fromisoformat(str(day)), time.min, CHINA).astimezone(timezone.utc)
 
 
 def schedule(start, end, frequency, day=1, month_end=True):
@@ -53,8 +60,12 @@ class Plans:
             if "confirmation_days" not in columns:
                 db.execute("ALTER TABLE plan_versions ADD COLUMN confirmation_days INTEGER NOT NULL DEFAULT 1")
 
-    def save(self, fund, *, plan=None, **changes):
-        now = datetime.now(timezone.utc).isoformat()
+    def save(self, fund, *, plan=None, start_day=None, **changes):
+        now = datetime.now(timezone.utc)
+        today = now.astimezone(CHINA).date()
+        start_day = date.fromisoformat(str(start_day)) if start_day is not None else None
+        if plan is not None and start_day is not None:
+            raise ValueError("生效日期仅在新建定投计划时设置")
         with self.store.write() as db:
             previous = db.execute("""
                 SELECT v.* FROM plan_versions v JOIN plans p ON p.id=v.plan
@@ -83,26 +94,30 @@ class Plans:
             if not active or active["archived"]:
                 raise ValueError("Select an active fund")
             options.update(platform=platform, day=day, confirmation_days=confirmation_days)
-            current = db.execute("SELECT id FROM plans WHERE fund=? AND state!='ended'", (fund,)).fetchone()
+            current = db.execute("SELECT id,created FROM plans WHERE fund=? AND state!='ended'", (fund,)).fetchone()
             if plan is not None and (not current or current["id"] != plan or not previous):
                 raise ValueError("Select an active plan")
             if current and previous and previous["plan"] == current["id"] and plan_terms(previous) == plan_terms(options):
-                return current["id"]
+                if start_day is None or datetime.fromisoformat(current["created"]).astimezone(CHINA).date() == start_day:
+                    return current["id"]
             if plan is None and current:
                 raise ValueError("This fund already has an active plan")
-            version = 1
             if plan is None:
+                version = 1
+                effective = now if start_day in (None, today) else start_timestamp(start_day)
                 plan = db.execute("INSERT INTO plans(fund,created,state) VALUES (?,?,'running')",
-                                  (fund, now)).lastrowid
-                db.execute("INSERT INTO plan_events(plan,effective,state) VALUES (?,?,'running')", (plan, now))
+                                  (fund, effective.isoformat())).lastrowid
+                db.execute("INSERT INTO plan_events(plan,effective,state) VALUES (?,?,'running')",
+                           (plan, min(now, effective).isoformat()))
             else:
                 version = previous["version"] + 1
+                effective = max(now, datetime.fromisoformat(previous["effective"]))
             db.execute("INSERT OR IGNORE INTO platforms VALUES (?)", (platform,))
             db.execute("""
                 INSERT INTO plan_versions(plan,version,effective,platform,amount,frequency,day,rate,
                                           discount,month_end,fixed_fee,confirmation_days)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
-            """, (plan, version, now, platform, str(amount), frequency, day, str(rate),
+            """, (plan, version, effective.isoformat(), platform, str(amount), frequency, day, str(rate),
                   str(discount), int(bool(options["month_end"])), str(fixed) if fixed is not None else None,
                   confirmation_days))
             return plan

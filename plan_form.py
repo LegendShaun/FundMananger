@@ -1,13 +1,13 @@
 from PySide6.QtWidgets import QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLineEdit, QSpinBox
 
-from ui_common import attempt
+from ui_common import ISO_DATE, attempt, date_editor
 
 FREQUENCIES = {"每日": "daily", "每周": "weekly", "每月": "monthly"}
 WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
 
 class PlanForm(QDialog):
-    def __init__(self, parent, title, values, save):
+    def __init__(self, parent, title, values, save, *, creating=False):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setMinimumWidth(460)
@@ -21,6 +21,10 @@ class PlanForm(QDialog):
             ("amount", "投入金额", ""),
         ):
             self.add_input(key, label, values.get(key, default))
+
+        self.start_day = date_editor() if creating else None
+        if self.start_day is not None:
+            self.form.addRow("生效日期", self.start_day)
 
         frequency = values.get("frequency", "daily")
         day = values.get("day", 1)
@@ -84,5 +88,7 @@ class PlanForm(QDialog):
         entry = {key: editor.text().strip() for key, editor in self.inputs.items()}
         entry.update(frequency=frequency, day=day, month_end=self.month_end.currentData(),
                      confirmation_days=self.confirmation_days.value())
+        if self.start_day is not None:
+            entry["start_day"] = self.start_day.date().toString(ISO_DATE)
         attempt(self, lambda: self.save(entry), super().accept)
 

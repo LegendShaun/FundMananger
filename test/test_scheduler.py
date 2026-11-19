@@ -1,15 +1,44 @@
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 import unittest
 
 from application import Application
 from dca import Plans
 from fund_store import Store
-from scheduler import Scheduler
+from scheduler import Scheduler, today
 from simulation import Simulation
 
 
 class SchedulerTests(unittest.TestCase):
+    def test_backdated_plan_generates_only_its_eligible_days(self):
+        app = Application(":memory:")
+        self.addCleanup(app.close)
+        start = date(2026, 11, 18)
+        through = start + timedelta(days=2)
+        for code in ("000001", "000002"):
+            app.store.save_fund(code, code)
+        plan = app.plans.save("000001", start_day=start, platform="A", amount=100, confirmation_days=0)
+        app.plans.save("000002", start_day=start, platform="A", amount=100)
+        app.simulation.record_market_day("000001", start.isoformat(), subscription_open=True, nav=2)
+        self.assertEqual(app.scheduler.run(start - timedelta(days=1), plan_id=plan), {})
+        self.assertEqual(app.scheduler.run(through, plan_id=plan), {
+            (plan, start): "filled",
+            (plan, start + timedelta(days=1)): "pending",
+            (plan, through): "pending",
+        })
+        app.scheduler.run(through, plan_id=plan)
+        self.assertEqual(app.store.db.execute("SELECT COUNT(*) FROM executions").fetchone()[0], 3)
+
+    def test_future_plan_keeps_a_pause_set_before_it_starts(self):
+        app = Application(":memory:")
+        self.addCleanup(app.close)
+        app.store.save_fund("000001", "Fund")
+        start = today() + timedelta(days=2)
+        plan = app.plans.save("000001", start_day=start, platform="A", amount=100)
+        self.assertEqual(list(app.scheduler.dates(plan, today(), start)), [(start, 1)])
+        app.plans.change_state(plan, "paused")
+        self.assertEqual(app.scheduler.run(start), {})
+
     def test_plan_created_before_dawn_uses_the_same_beijing_trading_date(self):
         store = Store(":memory:")
         self.addCleanup(store.db.close)

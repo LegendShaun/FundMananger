@@ -466,6 +466,7 @@ class FundDetail(QWidget):
         dialog = PlanForm(
             self, "修改定投计划" if plan_id else "创建定投计划", values,
             lambda entry: self.app.plans.save(self.code, plan=plan_id, **entry),
+            creating=plan_id is None,
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.on_quote_refresh(self.code)
