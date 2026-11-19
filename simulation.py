@@ -22,6 +22,29 @@ def subscription(amount, rate, discount, nav, fixed_fee=None):
     return amount - net, net / nav
 
 
+def correction_amounts(amount, nav, shares, *, rate, discount, fixed_fee=None):
+    """Calculate one missing order value using the original plan fee or an actual fixed fee."""
+    values = tuple(None if value in ("", None) else decimal(value) for value in (amount, nav, shares))
+    if values.count(None) != 1 or 0 in values:
+        raise ValueError("请填写两项大于零的交易数据")
+    amount, nav, shares = values
+    if amount is None:
+        net = nav * shares
+        if fixed_fee not in ("", None):
+            fee = decimal(fixed_fee)
+            return net + fee, nav, shares, fee
+        rate, discount = map(decimal, (rate, discount))
+        fee = net * rate * discount / 1000
+        return net + fee, nav, shares, fee
+
+    fixed = fixed_fee if fixed_fee not in ("", None) else None
+    if nav is None:
+        fee, net = subscription(amount, rate, discount, 1, fixed)
+        return amount, net / shares, shares, fee
+    fee, shares = subscription(amount, rate, discount, nav, fixed)
+    return amount, nav, shares, fee
+
+
 class Simulation:
     def __init__(self, store):
         self.store = store

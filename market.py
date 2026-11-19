@@ -163,6 +163,21 @@ class Market:
             records[day] = Quote(code, day, str(nav) if nav is not None else None, item.open, item.published)
         return records
 
+    @classmethod
+    def lookup_nav(cls, code, day, sources):
+        values = set()
+        for source in sources:
+            try:
+                feed = source.fetch(code, day, day)
+                record = cls.validated(feed, code, day, day).get(day)
+                if record and record.nav is not None:
+                    values.add(Decimal(record.nav))
+            except (OSError, ValueError, TypeError, AttributeError, KeyError, DecimalException):
+                continue
+        if len(values) > 1:
+            raise ValueError("数据源的申购日净值不一致，请核对后手动填写")
+        return str(next(iter(values))) if values else None
+
     def refresh(self, code, start, end, sources):
         errors, feeds = [], []
         for source in sources:

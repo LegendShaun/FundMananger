@@ -17,6 +17,13 @@ class Source:
 
 
 class MarketTests(unittest.TestCase):
+    def test_exact_day_lookup_requires_matching_sources(self):
+        day = "2026-01-02"
+        self.assertIsNone(Market.lookup_nav("000001", day, []))
+        self.assertEqual(Decimal(Market.lookup_nav("000001", day, [Source("A", "2"), Source("B", "2.00")])), 2)
+        with self.assertRaises(ValueError):
+            Market.lookup_nav("000001", day, [Source("A", "2"), Source("B", "3")])
+
     def test_conflict_does_not_create_quote_and_manual_reprices_simulation(self):
         store = Store(":memory:")
         self.addCleanup(store.db.close)
