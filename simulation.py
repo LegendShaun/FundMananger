@@ -55,8 +55,9 @@ def correction_amounts(amount, nav, shares, *, rate, discount, fixed_fee=None):
 
 
 class Simulation:
-    def __init__(self, store):
+    def __init__(self, store, *, direct_source=None):
         self.store = store
+        self.direct_source = direct_source
         store.db.executescript(f"""
             CREATE TABLE IF NOT EXISTS executions ({EXECUTION_SCHEMA});
             CREATE TABLE IF NOT EXISTS market_days (
@@ -137,8 +138,7 @@ class Simulation:
                     nav=COALESCE(excluded.nav,market_days.nav)
             """, (fund, day, subscription_open, str(nav) if nav is not None else None))
 
-    @staticmethod
-    def subscription_open(db, terms, day):
+    def subscription_open(self, db, terms, day):
         fund, platform = terms["fund"], terms["platform"]
         explicit = terms["subscription_open"]
         if explicit is not None and db.execute(
@@ -152,12 +152,15 @@ class Simulation:
             SELECT * FROM subscription_rules WHERE fund=? AND day=? AND platform IN ('',?)
         """, (fund, day, platform))}
         history, channel = rules.get(""), rules.get(platform)
+        has_direct_source = self.direct_source is not None and self.direct_source(fund, platform) is not None
+        if has_direct_source and channel is None:
+            return None
         if channel is not None and channel["observed_only"]:
             # A live sales page does not date its status. Require corroborating dated status
             # before applying its captured amount to a simulation.
             dated_state = history["state"] if history else {0: "closed", 1: "open"}.get(explicit)
             if channel["state"] != dated_state:
-                return False if dated_state == "closed" else None
+                return False if dated_state == "closed" and not has_direct_source else None
         rule = channel if channel is not None else history
         if rule is None:
             return explicit

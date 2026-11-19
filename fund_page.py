@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QLabel, QMessage
 
 from correction_form import CorrectionForm
 from dashboard import Dashboard
+from direct_sources import direct_source
 from fund_catalog import CACHE_NAME, fetch_catalog, read_catalog
 from fund_form import FundForm
 from holding_form import InitialHoldingForm
@@ -21,7 +22,7 @@ STATUS = {"waiting_nav": "等待申购日净值", "waiting_confirmation": "等�
 KINDS = {"initial": "初始持仓", "buy": "买入", "sell": "卖出", "cash": "现金分红", "reinvest": "红利再投资"}
 FUND_SORT_COLUMNS = {1: "name", 5: "value", 6: "unrealized", 7: "daily_profit", 9: "unrealized_pct"}
 EXECUTION_HEADERS = ["计划", "版本", "计划日期", "申购日期", "确认日期", "平台",
-                     "状态", "金额", "申购日净值", "费", "确认份额"]
+                     "状态", "金额", "申购日净值", "费", "确认份额", "申购规则来源"]
 
 
 def execution_status(row):
@@ -32,6 +33,8 @@ def execution_status(row):
     if row["status"] == "pending":
         if row["conflict"]:
             return "待核对行情来源"
+        if row["channel_source"] is None and direct_source(row["fund"], row["platform"]) is not None:
+            return "待获取平台申购规则"
         limit = row["channel_limit"]
         if limit is not None and Decimal(row["amount"]) > Decimal(limit):
             return f"待核实（超过平台限额 {fmt(limit)}）"
@@ -52,13 +55,16 @@ def execution_rows(db, fund=None):
             COALESCE(o.nav,e.nav) actual_nav, COALESCE(o.shares,e.shares) actual_shares,
             COALESCE(o.fee,e.fee) actual_fee, m.nav market_nav, x.day IS NOT NULL AS conflict,
             h.state history_state, r.state channel_state,
-            CASE WHEN r.observed_only=0 OR h.state=r.state THEN r.daily_limit END AS channel_limit,
+            h.source history_source, r.source channel_source, s.status_source,
+            CASE WHEN r.observed_only=0 OR r.state=COALESCE(h.state, CASE m.subscription_open
+                WHEN 1 THEN 'open' WHEN 0 THEN 'closed' END) THEN r.daily_limit END AS channel_limit,
             v.rate,v.discount,v.fixed_fee
         FROM plans p JOIN executions e ON p.id=e.plan
         JOIN funds f ON f.code=p.fund
         JOIN plan_versions v ON v.plan=e.plan AND v.version=e.version
         LEFT JOIN execution_overrides o ON o.plan=e.plan AND o.execution_day=e.day
         LEFT JOIN market_days m ON m.fund=p.fund AND m.day=COALESCE(o.day,e.application_day,e.day)
+        LEFT JOIN quote_sources s ON s.fund=m.fund AND s.day=m.day
         LEFT JOIN quote_conflicts x ON x.fund=p.fund AND x.day=COALESCE(o.day,e.application_day,e.day)
         LEFT JOIN subscription_rules h ON h.fund=p.fund AND h.day=COALESCE(o.day,e.application_day,e.day)
             AND h.platform=''
@@ -74,12 +80,17 @@ def execution_cells(row):
     nav = row["actual_nav"]
     if row["status"] in {"pending", "waiting_nav", "waiting_confirmation"}:
         nav = None if row["conflict"] else row["market_nav"] or nav
+    rule_source = row["status_source"]
+    if rule_source != "手动":
+        rule_source = row["channel_source"]
+        if rule_source is None and direct_source(row["fund"], row["platform"]) is None:
+            rule_source = row["history_source"] or row["status_source"]
     return (
         row["plan"], row["version"], display_time(row["day"]),
         display_time(row["actual_day"]) if purchased else None,
         display_time(row["actual_confirmation"]) if completed else None,
         row["platform"], execution_status(row), fmt(row["amount"]),
-        fmt(nav, 4), fmt(row["actual_fee"]), fmt_shares(row["actual_shares"]),
+        fmt(nav, 4), fmt(row["actual_fee"]), fmt_shares(row["actual_shares"]), rule_source,
     )
 
 

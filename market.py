@@ -284,32 +284,47 @@ class Market:
             raise ValueError("数据源的申购日净值不一致，请核对后手动填写")
         return str(next(iter(values))) if values else None
 
-    def refresh(self, code, start, end, sources):
+    def refresh(self, code, start, end, sources, *, direct=()):
         errors, feeds, purchase_rules = [], [], {}
-        for source in sources:
+        direct = tuple(direct)
+        direct_names = {source.name for source in direct}
+        direct_by_platform = {source.platform: source.name for source in direct}
+        for source in (*direct, *sources):
             try:
                 feed = source.fetch(code, start, end)
                 records = self.validated(feed, code, start, end)
                 rules = self.validated_rules(feed, code, start, end)
-                feeds.append((feed.name, records))
-                for key, terms in rules.items():
-                    purchase_rules.setdefault(key, {})[terms] = feed.name
+                is_direct = source in direct
+                if is_direct and any(key[2] != source.platform for key in rules):
+                    raise ValueError("官网来源返回了不匹配的申购平台")
+                feeds.append((feed.name, records, is_direct))
+                for key, (state, limit, observed_only) in rules.items():
+                    priority = (observed_only, not is_direct)
+                    purchase_rules.setdefault(key, {}).setdefault(priority, {})[(state, limit)] = feed.name
             except (OSError, ValueError, TypeError, AttributeError, KeyError, DecimalException) as error:
                 errors.append(f"{source.name}: {error}")
         with self.store.write() as db:
-            for day in sorted({day for _, records in feeds for day in records}):
-                observations = [(name, records[day]) for name, records in feeds if day in records]
-                navs = [(name, item) for name, item in observations if item.nav is not None]
-                statuses = [(name, item) for name, item in observations if item.open is not None]
+            for day in sorted({day for _, records, _ in feeds for day in records}):
+                observations = [(name, records[day], is_direct)
+                                for name, records, is_direct in feeds if day in records]
+                navs = [(name, item) for name, item, _ in observations if item.nav is not None]
+                direct_navs = [(name, item) for name, item, is_direct in observations
+                               if is_direct and item.nav is not None]
+                statuses = [(name, item) for name, item, is_direct in observations
+                            if not is_direct and item.open is not None]
                 old = self.metadata(db, code, day)
+                cached_direct_nav = old and old["nav"] is not None and old["nav_source"] in direct_names
+                if direct_navs or cached_direct_nav:
+                    navs = direct_navs
                 conflict = (len({Decimal(item.nav) for _, item in navs}) > 1
                             or len({item.open for _, item in statuses}) > 1
                             or bool(old and old["nav"] is not None and old["nav_source"] != "手动"
+                                    and (not direct_navs or cached_direct_nav)
                                     and any(Decimal(item.nav) != Decimal(old["nav"]) for _, item in navs))
                             or bool(old and old["subscription_open"] is not None and old["status_source"] != "手动"
                                     and any(item.open != bool(old["subscription_open"]) for _, item in statuses)))
                 if conflict:
-                    detail = json.dumps([(name, item.nav, item.open) for name, item in observations],
+                    detail = json.dumps([(name, item.nav, item.open) for name, item, _ in observations],
                                         ensure_ascii=False)
                     db.execute("INSERT OR REPLACE INTO quote_conflicts VALUES (?,?,?,?)",
                                (code, day, detail, self.now()))
@@ -320,14 +335,23 @@ class Market:
                 self.save(db, code, day, nav.nav if nav else None, status.open if status else None,
                           nav_source, status_source, nav.published if nav else None)
                 db.execute("DELETE FROM quote_conflicts WHERE fund=? AND day=?", (code, day))
-            for key, observed in purchase_rules.items():
-                observed_only = min(terms[2] for terms in observed)
-                comparable = [(terms, source) for terms, source in observed.items() if terms[2] == observed_only]
+            for key, candidates in purchase_rules.items():
+                priority = min(candidates)
+                observed_only, from_other_source = priority
+                direct_name = direct_by_platform.get(key[2])
+                if from_other_source and direct_name:
+                    cached_direct = db.execute("""
+                        SELECT 1 FROM subscription_rules WHERE fund=? AND day=? AND platform=?
+                        AND source=? AND observed_only<=?
+                    """, (*key, direct_name, observed_only)).fetchone()
+                    if cached_direct:
+                        continue
+                comparable = candidates[priority]
                 if len(comparable) > 1:
                     db.execute("DELETE FROM subscription_rules WHERE fund=? AND day=? AND platform=?", key)
                     errors.append(f"{code} / {key[1]} 申购规则来源不一致")
                     continue
-                (state, limit, _), source = comparable[0]
+                ((state, limit), source), = comparable.items()
                 self.save_purchase_rule(db, *key, state, limit, source, observed_only=observed_only)
         return errors
 
@@ -424,8 +448,11 @@ class Market:
                     UNION ALL SELECT day FROM transactions WHERE fund=?
                     UNION ALL SELECT date(created,'+8 hours') FROM plans WHERE fund=?
                     UNION ALL SELECT day FROM market_days WHERE fund=?
+                    UNION ALL SELECT COALESCE(e.application_day,e.day)
+                        FROM executions e JOIN plans p ON p.id=e.plan
+                        WHERE p.fund=? AND e.status IN ('pending','waiting_nav','waiting_confirmation')
                 )
-            """, (code, code, code, code)).fetchone()
-            active = (*sources, *direct_sources.get(code, ()))
-            errors.extend(self.refresh(code, min(starts[0] or cutoff, cutoff), end.isoformat(), active))
+            """, (code, code, code, code, code)).fetchone()
+            errors.extend(self.refresh(code, min(starts[0] or cutoff, cutoff), end.isoformat(), sources,
+                                       direct=direct_sources.get(code, ())))
         return errors

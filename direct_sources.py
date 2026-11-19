@@ -73,11 +73,11 @@ def plan_sources(db):
                     FROM executions e JOIN plans p ON p.id=e.plan
                     JOIN plan_versions v ON v.plan=e.plan AND v.version=e.version
                     LEFT JOIN subscription_rules r ON r.fund=p.fund AND r.day=COALESCE(e.application_day,e.day)
-                        AND r.platform=v.platform AND r.observed_only=0
+                        AND r.platform=v.platform AND r.source=? AND r.observed_only=0
                         AND (r.state!='limited' OR r.daily_limit IS NOT NULL)
                     WHERE p.fund=? AND v.platform=? AND r.fund IS NULL
                     AND e.status IN ('pending','waiting_nav','waiting_confirmation')
-                """, (code, platform))
+                """, (source.name, code, platform))
             }
         if source is not None:
             sources.setdefault(code, []).append(source)

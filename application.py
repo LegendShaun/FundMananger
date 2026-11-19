@@ -6,6 +6,7 @@ import sqlite3
 from tempfile import NamedTemporaryFile
 
 from dca import Plans
+from direct_sources import direct_source
 from exchange_calendar import closed_for_fund
 from fund_store import Store
 from history import History
@@ -59,7 +60,7 @@ class Application:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.store = Store(path)
         self.plans = Plans(self.store)
-        self.simulation = Simulation(self.store)
+        self.simulation = Simulation(self.store, direct_source=direct_source)
         self.ledger = Ledger(self.store)
         self.market = Market(self.ledger)
         self.history = History(self.ledger)

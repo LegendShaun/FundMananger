@@ -8,7 +8,8 @@ from dca import Plans
 from direct_sources import DachengDirect, plan_sources
 from fund_store import Store
 from ledger import Ledger
-from market import Eastmoney, Feed, JsonSource, Market, Quote
+from issuer_sources import EFundsDirect
+from market import Eastmoney, Feed, JsonSource, Market, PurchaseRule, Quote
 from morgan import MorganDirect
 from simulation import Simulation
 
@@ -131,6 +132,47 @@ class MarketTests(unittest.TestCase):
         plan = app.store.db.execute("SELECT id FROM plans WHERE fund='017641'").fetchone()[0]
         app.plans.save("017641", plan=plan, platform="摩根资产管理")
         self.assertIsInstance(plan_sources(app.store.db)["017641"][0], MorganDirect)
+
+    def test_refresh_rechecks_cached_rules_against_the_plan_platform(self):
+        app = Application(":memory:")
+        self.addCleanup(app.close)
+        code, day, platform = "009051", "2026-11-17", "易方达e钱包"
+        end = date.fromisoformat(day)
+        app.store.save_fund(code, code)
+        plan = app.plans.save(code, start_day=day, platform=platform, amount=100, confirmation_days=0)
+        public = Source("通用行情", "2")
+        db = app.store.db
+
+        with patch.object(EFundsDirect, "fetch", return_value=Feed(EFundsDirect.name, [])):
+            self.assertFalse(app.market.update_all([public], end=end, direct_sources=plan_sources(db)))
+        self.assertEqual(app.scheduler.run(end)[(plan, end)], "pending")
+        self.assertEqual(app.market.metadata(db, code, day)["nav_source"], public.name)
+
+        with app.store.write() as db:
+            app.market.save_purchase_rule(db, code, day, platform, "closed", None, "旧规则来源")
+        routes = plan_sources(db)
+        self.assertEqual(routes[code][0].pending_days, {day})
+        official = Feed(EFundsDirect.name, [Quote(code, day, nav="2.5")],
+                        purchase_rules=[PurchaseRule(code, day, platform, "limited", "100")])
+        competing = Feed(public.name, [Quote(code, day, "2", True)],
+                         purchase_rules=[PurchaseRule(code, day, platform, "closed")])
+        with patch.object(EFundsDirect, "fetch", return_value=official), patch.object(
+            public, "fetch", return_value=competing
+        ):
+            self.assertFalse(app.market.update_all([public], end=end, direct_sources=routes))
+
+        self.assertEqual(app.scheduler.run(end)[(plan, end)], "filled")
+        self.assertEqual(app.market.metadata(db, code, day)["nav_source"], EFundsDirect.name)
+        rule, = db.execute("SELECT * FROM subscription_rules").fetchall()
+        self.assertEqual((rule["source"], Decimal(rule["daily_limit"])), (EFundsDirect.name, 100))
+        self.assertEqual(Decimal(db.execute("SELECT shares FROM executions").fetchone()[0]), 40)
+
+        with patch.object(EFundsDirect, "fetch", side_effect=OSError("offline")), patch.object(
+            public, "fetch", return_value=competing
+        ):
+            self.assertEqual(len(app.market.update_all([public], end=end, direct_sources=plan_sources(db))), 1)
+        self.assertEqual(app.market.metadata(db, code, day)["nav_source"], EFundsDirect.name)
+        self.assertEqual(db.execute("SELECT source FROM subscription_rules").fetchone()[0], EFundsDirect.name)
 
     def test_dacheng_direct_limit_is_saved_for_the_query_day_only(self):
         app = Application(":memory:")
