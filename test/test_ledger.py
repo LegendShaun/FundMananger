@@ -17,6 +17,31 @@ class LedgerTests(unittest.TestCase):
         self.store.save_fund("000001", "Fund", holdings=[
             ("A", "2026-01-01", 10, 10, 1), ("B", "2026-01-01", 20, 30, "1.5")])
 
+    def test_rounded_shares_drive_fifo_and_market_value_inputs(self):
+        buy = self.ledger.record("000001", "A", "buy", "2026-02-08", amount=100, nav=3)
+        sale = self.ledger.record("000001", "A", "sell", "2026-02-09", nav=3, shares="10.005", fee=0)
+        accounts, sales = self.ledger.replay()
+        self.assertEqual(accounts[("000001", "A")].shares, Decimal("33.32"))
+        self.assertEqual(sum(part["proceeds"] for part in sales[sale]), Decimal("30.03"))
+        row = self.store.db.execute("SELECT shares,shares_rounded FROM transactions WHERE id=?", (buy,)).fetchone()
+        self.assertEqual(tuple(row), ("33.33", 1))
+
+    def test_legacy_fractional_redemption_can_close_rounded_lots(self):
+        with self.store.write() as db:
+            db.executemany("""
+                INSERT INTO transactions(fund,platform,kind,day,confirmed,amount,nav,shares,fee)
+                VALUES ('000001','B',?,?,?,?,?,?,?)
+            """, [
+                ("buy", "2026-02-08", "2026-02-08", "1", "3", "0.334", "0"),
+                ("buy", "2026-02-09", "2026-02-09", "1", "3", "0.334", "0"),
+                ("sell", "2026-02-10", "2026-02-10", None, "3", "20.668", "0"),
+            ])
+        accounts, sales = self.ledger.replay()
+        account = accounts[("000001", "B")]
+        self.assertEqual((account.shares, account.cost, account.proceeds),
+                         (0, 0, Decimal("61.98")))
+        self.assertEqual(sum(part["shares"] for part in next(iter(sales.values()))), Decimal("20.66"))
+
     def test_fifo_fees_and_dividends(self):
         ledger = self.ledger
         ledger.redemption_rules("000001", [(0, 2), (7, 1), (30, 0)])

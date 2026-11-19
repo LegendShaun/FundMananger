@@ -373,9 +373,11 @@ class FundDetail(QWidget):
         events = self.app.ledger.events(fund=self.code)
         populate(self.transactions, [(row["source"], row["platform"], KINDS[row["kind"]],
                                       display_time(row["day"]), display_time(row["confirmed"]),
-                                      fmt(row["amount"]), fmt(row["nav"], 4), fmt(row["shares"]),
+                                      fmt(row["amount"]), fmt(row["nav"], 4),
+                                      fmt(sum(part["shares"] for part in self.sales[row["ordinal"]])
+                                          if row["kind"] == "sell" and row["ordinal"] in self.sales else row["shares"]),
                                       fmt(sum(part["fee"] for part in self.sales[row["ordinal"]])
-                                          if row["kind"] == "sell" and row["ordinal"] in self.sales else row["fee"]))
+                                          if row["kind"] == "sell" and self.sales.get(row["ordinal"]) else row["fee"]))
                                      for row in reversed(events)],
                  [row["ordinal"] if row["kind"] == "sell" else None for row in reversed(events)])
         dividends = self.db.execute("""

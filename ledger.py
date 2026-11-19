@@ -3,7 +3,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 import json
 
-from fund_store import decimal, initial_values
+from fund_store import decimal, initial_values, positive_shares, round_shares
 
 ZERO = Decimal(0)
 
@@ -19,6 +19,7 @@ class Lot:
     confirmed: str
     shares: Decimal
     cost: Decimal
+    legacy_remaining: Decimal
 
 
 @dataclass
@@ -71,8 +72,16 @@ class Ledger:
             );
         """)
         with store.write() as db:
-            if not any(row[1] == "declared" for row in db.execute("PRAGMA table_info(transactions)")):
+            columns = {row[1] for row in db.execute("PRAGMA table_info(transactions)")}
+            if "declared" not in columns:
                 db.execute("ALTER TABLE transactions ADD COLUMN declared TEXT")
+            if "shares_rounded" not in columns:
+                db.execute("""
+                    ALTER TABLE transactions ADD COLUMN shares_rounded INTEGER
+                    NOT NULL DEFAULT 0 CHECK(shares_rounded IN (0,1))
+                """)
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='daily_snapshots'").fetchone():
+                    db.execute("DELETE FROM daily_snapshots")
             if not any(row[1] == "confirmed" for row in db.execute("PRAGMA table_info(execution_overrides)")):
                 db.execute("ALTER TABLE execution_overrides ADD COLUMN confirmed TEXT")
 
@@ -141,6 +150,8 @@ class Ledger:
                 raise ValueError("实际到账或再投资金额不能超过该笔分红金额")
         if kind == "reinvest":
             shares = shares or amount / nav
+        if kind != "cash":
+            shares = positive_shares(shares)
         values = tuple(str(value) if value is not None else None for value in (amount, nav, shares, fee))
         with self.store.write() as db:
             db.execute("INSERT OR IGNORE INTO platforms VALUES (?)", (platform,))
@@ -150,8 +161,8 @@ class Ledger:
                 raise ValueError("请配置赎回费率，或填写实际赎回费（含 0）")
             transaction = db.execute("""
                 INSERT INTO transactions(fund,platform,kind,day,confirmed,amount,nav,shares,fee,
-                                         record_day,ex_day,schedule,declared)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                         record_day,ex_day,schedule,declared,shares_rounded)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1)
             """, (fund, platform, kind, day, confirmed, *values, record_day, ex_day,
                   rule["id"] if rule else None, str(declared) if declared is not None else None)).lastrowid
             self.replay(fund=fund, platform=platform)
@@ -163,7 +174,8 @@ class Ledger:
         confirmed = day_string(confirmed or day)
         if confirmed < day:
             raise ValueError("份额确认日期不能早于申购日期")
-        amount, nav, shares, fee = map(decimal, (amount, nav, shares, fee))
+        amount, nav, fee = map(decimal, (amount, nav, fee))
+        shares = positive_shares(shares)
         platform = platform.strip()
         if not platform or not amount or not nav or not shares or fee >= amount:
             raise ValueError("请检查模拟成交修正输入")
@@ -195,20 +207,20 @@ class Ledger:
         return self.store.db.execute("""
             WITH events AS (
                 SELECT fund,platform,'initial' kind,day,day confirmed,cost amount,
-                       NULL nav,shares,NULL fee,NULL schedule,0 ordinal,'initial' source
+                       NULL nav,shares,NULL fee,NULL schedule,0 ordinal,'initial' source,1 shares_rounded
                 FROM initial_holdings
                 UNION ALL
                 SELECT p.fund,COALESCE(o.platform,v.platform),'buy',COALESCE(o.day,e.day),
                        COALESCE(o.confirmed,o.day,e.confirmed,e.day),COALESCE(o.amount,v.amount),COALESCE(o.nav,e.nav),
                        COALESCE(o.shares,e.shares),COALESCE(o.fee,e.fee),NULL,e.plan,
-                       'simulation/'||e.plan||'/'||e.day
+                       'simulation/'||e.plan||'/'||e.day,1
                 FROM executions e JOIN plans p ON p.id=e.plan
                 JOIN plan_versions v ON v.plan=e.plan AND v.version=e.version
                 LEFT JOIN execution_overrides o ON o.plan=e.plan AND o.execution_day=e.day
                 WHERE e.status='filled' AND COALESCE(o.failed,0)=0
                 UNION ALL
                 SELECT fund,platform,kind,day,confirmed,amount,nav,shares,fee,schedule,id,
-                       'transaction/'||id FROM transactions
+                       'transaction/'||id,shares_rounded FROM transactions
             )
             SELECT * FROM events WHERE confirmed<=? AND (? IS NULL OR fund=?) AND (? IS NULL OR platform=?)
             ORDER BY confirmed, CASE WHEN kind='initial' THEN 0 ELSE 1 END, day, ordinal, source
@@ -224,6 +236,33 @@ class Ledger:
         return accounts, redemptions
 
     @staticmethod
+    def match_redemption(row, lots):
+        # Old redemptions keep their original FIFO allocation to close legacy lots.
+        # Project each remaining balance to cents before calculating proceeds or cost.
+        legacy = not row["shares_rounded"]
+        shares = decimal(row["shares"])
+        eligible = sorted((lot for lot in lots if lot.confirmed <= row["day"]), key=lambda lot: lot.day)
+        balances = [lot.legacy_remaining if legacy else lot.shares for lot in eligible]
+        if sum(balances, ZERO) < shares:
+            raise ValueError(f'{row["fund"]} / {row["platform"]} 在 {row["day"]} 可赎回份额不足')
+        matches = []
+        for lot, balance in zip(eligible, balances):
+            used = min(balance, shares)
+            if not used:
+                continue
+            shares -= used
+            if legacy:
+                lot.legacy_remaining -= used
+                used = lot.shares - round_shares(lot.legacy_remaining)
+            else:
+                lot.legacy_remaining = max(ZERO, lot.legacy_remaining - used) if lot.shares > used else ZERO
+            if used:
+                matches.append((lot, used))
+            if not shares:
+                break
+        return matches
+
+    @staticmethod
     def apply(row, accounts, rules, redemptions):
         account = accounts.setdefault((row["fund"], row["platform"]), Account([]))
         kind = row["kind"]
@@ -232,30 +271,30 @@ class Ledger:
             account.dividends += amount
             return
         if kind != "sell":
-            account.lots.append(Lot(row["source"], row["day"], row["confirmed"], shares, amount))
+            quantity = round_shares(shares)
+            account.lots.append(Lot(row["source"], row["day"], row["confirmed"],
+                                    quantity, amount if quantity else ZERO, shares))
             if kind != "reinvest":
                 account.invested += amount
             return
-        eligible = sorted((lot for lot in account.lots if lot.shares and lot.confirmed <= row["day"]),
-                          key=lambda lot: lot.day)
-        if sum((lot.shares for lot in eligible), ZERO) < shares:
-            raise ValueError(f'{row["fund"]} / {row["platform"]} 在 {row["day"]} 可赎回份额不足')
+        matches = Ledger.match_redemption(row, account.lots)
         nav = decimal(row["nav"])
         basis, tiers = rules.get(row["schedule"], ("request", [(0, "0")]))
         cutoff = row["day"] if basis == "request" else row["confirmed"]
-        remaining, fee_remaining = shares, decimal(row["fee"] or 0)
+        fee_remaining = decimal(row["fee"] or 0)
         if fee_remaining > shares * nav:
             raise ValueError("赎回费不能超过赎回金额")
+        quantity = sum((used for _, used in matches), ZERO)
+        remaining = quantity
         breakdown = []
-        for lot in eligible:
-            used = min(lot.shares, remaining)
+        for lot, used in matches:
             days = (date.fromisoformat(cutoff) - date.fromisoformat(lot.confirmed)).days
             rate = next(decimal(value) for lower, value in reversed(tiers) if days >= lower)
             cost = lot.cost if used == lot.shares else lot.cost * used / lot.shares
             if row["fee"] is None:
                 fee = used * nav * rate / 100
             else:
-                fee = fee_remaining if used == remaining else decimal(row["fee"]) * used / shares
+                fee = fee_remaining if used == remaining else decimal(row["fee"]) * used / quantity
                 fee_remaining -= fee
             income = used * nav - fee
             lot.shares -= used
@@ -265,6 +304,7 @@ class Ledger:
             account.realized += income - cost
             breakdown.append(dict(source=lot.source, day=lot.day, shares=used, days=days,
                                   rate=rate, fee=fee, proceeds=income, realized=income - cost))
-            if not remaining:
-                break
+        if not matches:
+            account.proceeds -= fee_remaining
+            account.realized -= fee_remaining
         redemptions[row["ordinal"]] = breakdown
