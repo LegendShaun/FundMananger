@@ -47,7 +47,7 @@ class Feed:
     purchase_rules: list = field(default_factory=list)
 
 
-def download(url, timeout=8):
+def download_bytes(url, timeout=8):
     if urlsplit(url).scheme not in {"http", "https"}:
         raise ValueError("数据源必须为 HTTP 或 HTTPS")
     request = Request(url, headers={"User-Agent": "Mozilla/5.0",
@@ -56,7 +56,11 @@ def download(url, timeout=8):
         data = response.read(MAX_RESPONSE + 1)
     if len(data) > MAX_RESPONSE:
         raise ValueError("数据源响应过大")
-    return data.decode("utf-8-sig")
+    return data
+
+
+def download(url, timeout=8):
+    return download_bytes(url, timeout).decode("utf-8-sig")
 
 
 class Eastmoney:

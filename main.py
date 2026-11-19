@@ -17,6 +17,7 @@ from data_page import DataPage, SettingsPage
 from fund_page import FundPage
 from holding_form import InitialHoldingForm
 from market import Eastmoney, EastmoneyArchive, JsonSource, Market
+from morgan import MorganDirect
 from scheduler import CHINA, today
 from ui_common import Work, attempt
 
@@ -45,6 +46,7 @@ def sources(config):
         active.append(JsonSource(config["backup_source"]))
     elif active:
         active.append(EastmoneyArchive())
+    active.append(MorganDirect())
     return active
 
 
