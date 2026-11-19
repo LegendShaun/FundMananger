@@ -3,7 +3,8 @@ from decimal import Decimal
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit
 
-from simulation import correction_amounts
+from fund_store import round_shares
+from simulation import correction_amounts, subscription_fee
 from ui_common import ISO_DATE, attempt, date_editor
 
 AMOUNTS = {"amount": "实际投入", "nav": "申购日单位净值", "shares": "确认份额"}
@@ -38,7 +39,7 @@ class CorrectionForm(QDialog):
         self.amounts = {}
         for key, label in AMOUNTS.items():
             current = record["amount"] if key == "amount" else record[f"actual_{key}"]
-            editor = QLineEdit(current)
+            editor = QLineEdit(str(round_shares(current)) if key == "shares" else current)
             editor.setReadOnly(key == "shares")
             self.amounts[key] = editor
             form.addRow(label, editor)
@@ -46,7 +47,7 @@ class CorrectionForm(QDialog):
 
         self.fee = QLineEdit()
         self.fee.setPlaceholderText(f'按计划计算：{record["actual_fee"]}')
-        estimated = self.calculate()[3]
+        estimated = subscription_fee(record["amount"], record["rate"], record["discount"], record["fixed_fee"])
         if Decimal(record["actual_fee"]) != estimated:
             self.fee.setText(record["actual_fee"])
         form.addRow("实际申购费（可留空）", self.fee)

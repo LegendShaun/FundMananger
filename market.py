@@ -266,6 +266,8 @@ class Market:
                         continue
                     fee, shares = subscription(fill["amount"], fill["rate"], fill["discount"],
                                                quote.nav, fill["fixed_fee"])
+                    if not shares:
+                        raise ValueError("修正后的净值使模拟成交不足 0.01 份，请先核对该笔成交")
                     db.execute("UPDATE executions SET nav=?,fee=?,shares=? WHERE plan=? AND day=?",
                                (quote.nav, str(fee), str(shares), fill["plan"], fill["day"]))
                     self.ledger.audit(db, "simulation_nav", f'{fill["plan"]}/{fill["day"]}', dict(fill),

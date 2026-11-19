@@ -48,7 +48,7 @@ class LedgerTests(unittest.TestCase):
                                         ("A", "2026-01-01", "4", "6", ""))
         self.assertEqual(self.store.funds()[0]["name"], "New name")
         row = self.store.db.execute("SELECT shares FROM initial_holdings WHERE platform='A'").fetchone()
-        self.assertEqual(row["shares"], "12")
+        self.assertEqual(row["shares"], "12.00")
         audit = self.store.db.execute("SELECT subject,target FROM corrections").fetchall()
         self.assertEqual([tuple(row) for row in audit], [("initial_holding", "000001/A")])
 

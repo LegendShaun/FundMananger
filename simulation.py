@@ -1,5 +1,5 @@
 from datetime import date
-from fund_store import decimal
+from fund_store import decimal, positive_shares, round_shares
 
 EXECUTION_SCHEMA = """
     plan INTEGER NOT NULL, day TEXT NOT NULL, version INTEGER NOT NULL,
@@ -9,17 +9,24 @@ EXECUTION_SCHEMA = """
 """
 
 
-def subscription(amount, rate, discount, nav, fixed_fee=None):
-    amount, rate, discount, nav = map(decimal, (amount, rate, discount, nav))
-    if amount <= 0 or nav <= 0 or rate > 100 or discount > 10:
+def subscription_fee(amount, rate, discount, fixed_fee=None):
+    amount, rate, discount = map(decimal, (amount, rate, discount))
+    if amount <= 0 or rate > 100 or discount > 10:
         raise ValueError("Invalid subscription input")
     if fixed_fee is not None:
         fee = decimal(fixed_fee)
         if fee >= amount:
             raise ValueError("Fixed subscription fee must be smaller than amount")
-        return fee, (amount - fee) / nav
-    net = amount / (1 + rate * discount / 1000)
-    return amount - net, net / nav
+        return fee
+    return amount - amount / (1 + rate * discount / 1000)
+
+
+def subscription(amount, rate, discount, nav, fixed_fee=None):
+    amount, nav = map(decimal, (amount, nav))
+    if not nav:
+        raise ValueError("净值必须大于零")
+    fee = subscription_fee(amount, rate, discount, fixed_fee)
+    return fee, round_shares((amount - fee) / nav)
 
 
 def correction_amounts(amount, nav, shares, *, rate, discount, fixed_fee=None):
@@ -28,6 +35,8 @@ def correction_amounts(amount, nav, shares, *, rate, discount, fixed_fee=None):
     if values.count(None) != 1 or 0 in values:
         raise ValueError("请填写两项大于零的交易数据")
     amount, nav, shares = values
+    if shares is not None:
+        shares = positive_shares(shares)
     if amount is None:
         net = nav * shares
         if fixed_fee not in ("", None):
@@ -39,10 +48,10 @@ def correction_amounts(amount, nav, shares, *, rate, discount, fixed_fee=None):
 
     fixed = fixed_fee if fixed_fee not in ("", None) else None
     if nav is None:
-        fee, net = subscription(amount, rate, discount, 1, fixed)
-        return amount, net / shares, shares, fee
+        fee = subscription_fee(amount, rate, discount, fixed)
+        return amount, (amount - fee) / shares, shares, fee
     fee, shares = subscription(amount, rate, discount, nav, fixed)
-    return amount, nav, shares, fee
+    return amount, nav, positive_shares(shares), fee
 
 
 class Simulation:
@@ -139,13 +148,15 @@ class Simulation:
                 status = "waiting_nav"
                 if terms["nav"] is not None:
                     nav = terms["nav"]
-                    confirmed = self.confirmation_day(db, terms["fund"], day, through, terms["confirmation_days"])
-                    if confirmed is None:
-                        status = "waiting_confirmation"
+                    calculated_fee, quantity = subscription(terms["amount"], terms["rate"], terms["discount"],
+                                                            nav, terms["fixed_fee"])
+                    if not quantity:
+                        status = "failed"
                     else:
-                        fee, shares = subscription(terms["amount"], terms["rate"], terms["discount"],
-                                                   nav, terms["fixed_fee"])
-                        status = "filled"
+                        confirmed = self.confirmation_day(db, terms["fund"], day, through, terms["confirmation_days"])
+                        status = "waiting_confirmation" if confirmed is None else "filled"
+                        if confirmed is not None:
+                            fee, shares = calculated_fee, quantity
             db.execute("""
                 INSERT INTO executions VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(plan,day) DO UPDATE SET
                     version=excluded.version,status=excluded.status,nav=excluded.nav,

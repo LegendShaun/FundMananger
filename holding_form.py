@@ -1,7 +1,7 @@
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox,
                                QFormLayout, QLabel, QLineEdit, QVBoxLayout)
 
-from fund_store import holding_amounts
+from fund_store import holding_amounts, round_shares
 from ui_common import ISO_DATE, attempt, date_editor
 
 
@@ -30,7 +30,7 @@ class InitialHoldingForm(QDialog):
             self.platform.setEditable(False)
             self.platform.setCurrentIndex(self.platform.findText(existing["platform"]))
             self.platform.setEnabled(False)
-            self.shares.setText(existing["shares"])
+            self.shares.setText(str(round_shares(existing["shares"])))
             self.cost.setText(existing["cost"])
 
         form = QFormLayout()

@@ -32,7 +32,7 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(scheduler.run(confirmation)[(plan, day)], "filled")
         row = store.db.execute("SELECT day, confirmed, nav, shares FROM executions WHERE day=?",
                                (day.isoformat(),)).fetchone()
-        self.assertEqual(tuple(row), (day.isoformat(), confirmation.isoformat(), "4", "25"))
+        self.assertEqual(tuple(row), (day.isoformat(), confirmation.isoformat(), "4", "25.00"))
         self.assertEqual(scheduler.run(confirmation), {})
 
     def test_pause_skip_resume_and_delayed_nav(self):

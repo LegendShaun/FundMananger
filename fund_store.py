@@ -1,6 +1,6 @@
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
-from decimal import Decimal, DecimalException
+from decimal import Decimal, DecimalException, ROUND_HALF_UP
 import sqlite3
 
 
@@ -9,6 +9,17 @@ def decimal(value, minimum=0):
     if not result.is_finite() or result < minimum:
         raise ValueError("Invalid numeric value")
     return result
+
+
+def round_shares(value):
+    return decimal(value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def positive_shares(value):
+    quantity = round_shares(value)
+    if not quantity:
+        raise ValueError("份额四舍五入后必须至少为 0.01 份")
+    return quantity
 
 
 def holding_amounts(shares, cost, unit_cost):
@@ -22,13 +33,12 @@ def holding_amounts(shares, cost, unit_cost):
     if 0 in values:
         raise ValueError("持有份额、持仓成本和持仓单价必须大于零")
     shares, cost, unit_cost = values
-    if shares is None:
-        shares = cost / unit_cost
-    elif cost is None:
+    shares = positive_shares(cost / unit_cost if shares is None else shares)
+    if cost is None:
         cost = shares * unit_cost
     elif unit_cost is None:
         unit_cost = cost / shares
-    elif abs(unit_cost - cost / shares) > Decimal("0.0001"):
+    elif round_shares(cost / unit_cost) != shares and abs(unit_cost - cost / shares) > Decimal("0.0001"):
         raise ValueError("持仓单价与持有份额、持仓成本不一致")
     return shares, cost, unit_cost
 

@@ -26,6 +26,8 @@ EXECUTION_HEADERS = ["计划", "版本", "计划日期", "申购日期", "确认
 def execution_status(row):
     if row["failed"]:
         return "已修正为未成交"
+    if row["status"] == "failed" and row["actual_nav"] is not None:
+        return "未成交（折算不足 0.01 份）"
     if row["status"] == "pending":
         if row["conflict"]:
             return "待核对行情来源"
@@ -61,7 +63,7 @@ def execution_cells(row):
         display_time(row["actual_day"]) if purchased else None,
         display_time(row["actual_confirmation"]) if completed else None,
         row["platform"], execution_status(row), fmt(row["amount"]),
-        fmt(row["actual_nav"], 4), fmt(row["actual_fee"]), fmt(row["actual_shares"], 4),
+        fmt(row["actual_nav"], 4), fmt(row["actual_fee"]), fmt(row["actual_shares"]),
     )
 
 
@@ -128,7 +130,7 @@ class FundPage(QStackedWidget):
             available.sort(key=lambda pair: getattr(pair[1], field), reverse=self.sort_descending)
             records = available + missing
         keys = [row["code"] for row, _ in records]
-        populate(self.list, [(row["code"], row["name"], display_time(row["added"]), fmt(metric.shares, 4),
+        populate(self.list, [(row["code"], row["name"], display_time(row["added"]), fmt(metric.shares),
                               fmt(metric.cost), fmt(metric.value), fmt(metric.unrealized),
                               fmt(metric.unrealized_pct) + ("%" if metric.unrealized_pct is not None else ""))
                              for row, metric in records], keys)
@@ -342,7 +344,7 @@ class FundDetail(QWidget):
         self.overview.refresh(self.code)
         accounts, self.sales = self.app.ledger.replay(fund=self.code, through=iso())
         populate(self.positions, [(platform, lot.source, display_time(lot.day), display_time(lot.confirmed),
-                                   fmt(lot.shares, 4), fmt(lot.cost))
+                                   fmt(lot.shares), fmt(lot.cost))
                                   for (_, platform), account in accounts.items() for lot in account.lots])
         versions = self.db.execute("""
             SELECT p.state,v.* FROM plans p JOIN plan_versions v ON v.plan=p.id
@@ -371,7 +373,7 @@ class FundDetail(QWidget):
         events = self.app.ledger.events(fund=self.code)
         populate(self.transactions, [(row["source"], row["platform"], KINDS[row["kind"]],
                                       display_time(row["day"]), display_time(row["confirmed"]),
-                                      fmt(row["amount"]), fmt(row["nav"], 4), fmt(row["shares"], 4),
+                                      fmt(row["amount"]), fmt(row["nav"], 4), fmt(row["shares"]),
                                       fmt(sum(part["fee"] for part in self.sales[row["ordinal"]])
                                           if row["kind"] == "sell" and row["ordinal"] in self.sales else row["fee"]))
                                      for row in reversed(events)],
@@ -382,7 +384,7 @@ class FundDetail(QWidget):
         populate(self.dividends, [(row["id"], row["platform"], KINDS[row["kind"]], display_time(row["record_day"]),
                                  display_time(row["ex_day"]), display_time(row["confirmed"]),
                                  fmt(row["declared"] or row["amount"]),
-                                 fmt(row["amount"]), fmt(row["nav"], 4), fmt(row["shares"], 4)) for row in dividends])
+                                 fmt(row["amount"]), fmt(row["nav"], 4), fmt(row["shares"])) for row in dividends])
         quotes = self.db.execute("""
             SELECT days.day, m.nav,m.subscription_open,s.nav_source,s.status_source,s.published,s.updated,c.detail
             FROM (SELECT day FROM market_days WHERE fund=? UNION SELECT day FROM quote_conflicts WHERE fund=?) days
@@ -497,7 +499,7 @@ class FundDetail(QWidget):
     def sale_details(self):
         sale = selected(self.transactions)
         if sale in self.sales:
-            text = "\n".join(f'{display_time(part["day"])} · {fmt(part["shares"], 4)} 份 · {part["days"]} 天 · '
+            text = "\n".join(f'{display_time(part["day"])} · {fmt(part["shares"])} 份 · {part["days"]} 天 · '
                              f'{fmt(part["rate"])}% · 费 {fmt(part["fee"])} · '
                              f'到账 {fmt(part["proceeds"])} · 收益 {fmt(part["realized"])}'
                              for part in self.sales[sale])
