@@ -9,13 +9,13 @@ from dashboard import Dashboard
 from fund_catalog import CACHE_NAME, fetch_catalog, read_catalog
 from fund_form import FundForm
 from holding_form import InitialHoldingForm
+from plan_form import FREQUENCIES, PlanForm
 from scheduler import today
 from ui_common import Work, attempt, button, confirmed, fields, fmt, iso, populate, selected, table
 
 STATE = {"running": "运行中", "paused": "已暂停", "ended": "已终止"}
 STATUS = {"pending": "待检查", "waiting_nav": "待净值", "failed": "失败", "filled": "模拟成交"}
 KINDS = {"initial": "初始持仓", "buy": "买入", "sell": "卖出", "cash": "现金分红", "reinvest": "红利再投资"}
-FREQUENCIES = {"每日": "daily", "每周": "weekly", "每月": "monthly"}
 FUND_SORT_COLUMNS = {1: "name", 5: "value", 6: "unrealized", 7: "unrealized_pct"}
 
 
@@ -368,20 +368,13 @@ class FundDetail(QWidget):
         """, (self.code,)).fetchone()
         values = dict(previous) if previous else {}
         plan_id = values.get("plan") if values.get("state") != "ended" else None
-        frequency = values.get("frequency", "daily")
-        options = dict(sorted(FREQUENCIES.items(), key=lambda item: item[1] != frequency))
-        month_end = {"月末执行": True, "跳过当月": False}
-        if values.get("month_end") == 0:
-            month_end = dict(reversed(list(month_end.items())))
-        entry = fields(self, "修改定投计划" if plan_id else "创建定投计划", [
-            ("platform", "购买平台", values.get("platform", "")), ("amount", "投入金额", values.get("amount", "")),
-            ("frequency", "频率", options), ("day", "每周星期（1–7）或每月日期（1–31）", values.get("day", 1)),
-            ("month_end", "当月没有指定日期", month_end), ("rate", "原始申购费率（%）", values.get("rate", "0")),
-            ("discount", "申购折扣（折；10 为原价）", values.get("discount", "10")),
-            ("fixed_fee", "固定申购费（留空使用外扣法）", values.get("fixed_fee")),
-        ])
-        if entry:
-            attempt(self, lambda: self.app.plans.save(self.code, plan=plan_id, **entry), self.changed)
+        dialog = PlanForm(
+            self, "修改定投计划" if plan_id else "创建定投计划", values,
+            lambda entry: self.app.plans.save(self.code, plan=plan_id, **entry),
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.changed()
+        dialog.deleteLater()
 
     def state(self, state):
         plan = selected(self.plans)
