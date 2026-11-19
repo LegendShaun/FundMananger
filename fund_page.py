@@ -18,7 +18,7 @@ STATE = {"running": "运行中", "paused": "已暂停", "ended": "已终止"}
 STATUS = {"waiting_nav": "等待申购日净值", "waiting_confirmation": "等待份额确认",
           "failed": "未成交（休市或暂停申购）", "filled": "模拟已确认"}
 KINDS = {"initial": "初始持仓", "buy": "买入", "sell": "卖出", "cash": "现金分红", "reinvest": "红利再投资"}
-FUND_SORT_COLUMNS = {1: "name", 5: "value", 6: "unrealized", 7: "unrealized_pct"}
+FUND_SORT_COLUMNS = {1: "name", 5: "value", 6: "unrealized", 8: "unrealized_pct"}
 EXECUTION_HEADERS = ["计划", "版本", "计划日期", "申购日期", "确认日期", "平台",
                      "状态", "金额", "申购日净值", "费", "确认份额"]
 
@@ -88,7 +88,7 @@ class FundPage(QStackedWidget):
         self.archived = QCheckBox("查看已归档")
         self.archived.toggled.connect(self.refresh)
         self.list = table(["基金代码", "基金名称", "添加日期", "份额", "持仓成本", "市值",
-                           "持仓收益额", "持仓收益率"])
+                           "持仓收益额", "今日收益", "持仓收益率"])
         self.sort_column, self.sort_descending = None, False
         self.name_collator = QCollator(QLocale("zh_CN"))
         self.name_collator.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
@@ -118,7 +118,10 @@ class FundPage(QStackedWidget):
         old = selected(self.list)
         funds = self.app.store.funds(self.archived.isChecked())
         day = iso()
-        records = [(row, self.app.history.at(day, fund=row["code"])) for row in funds]
+        records = []
+        for row in funds:
+            metric, changes = next(self.app.history.timeline(day, day, fund=row["code"]))
+            records.append((row, metric, changes["daily_profit"]))
         if self.sort_column == 1:
             records.sort(key=lambda pair: self.name_collator.sortKey(pair[0]["name"]),
                          reverse=self.sort_descending)
@@ -129,11 +132,11 @@ class FundPage(QStackedWidget):
                 (missing if getattr(pair[1], field) is None else available).append(pair)
             available.sort(key=lambda pair: getattr(pair[1], field), reverse=self.sort_descending)
             records = available + missing
-        keys = [row["code"] for row, _ in records]
+        keys = [row["code"] for row, _, _ in records]
         populate(self.list, [(row["code"], row["name"], display_time(row["added"]), fmt_shares(metric.shares),
-                              fmt(metric.cost), fmt(metric.value), fmt(metric.unrealized),
+                              fmt(metric.cost), fmt(metric.value), fmt(metric.unrealized), fmt(daily_profit),
                               fmt(metric.unrealized_pct) + ("%" if metric.unrealized_pct is not None else ""))
-                             for row, metric in records], keys)
+                             for row, metric, daily_profit in records], keys)
         if old in keys:
             self.list.selectRow(keys.index(old))
         if self.currentIndex() == 1:
