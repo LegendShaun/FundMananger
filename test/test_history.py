@@ -49,6 +49,25 @@ class HistoryTests(unittest.TestCase):
         [(_, no_data)] = history.timeline("2026-01-02", "2026-01-02", platform="B")
         self.assertEqual(no_data["investment_profit"], 0)
 
+    def test_daily_profit_skips_opening_balances_in_the_selected_scope(self):
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        Plans(store)
+        Simulation(store)
+        ledger = Ledger(store)
+        market = Market(ledger)
+        history = History(ledger)
+        store.save_fund("000001", "Fund", holdings=[
+            ("A", "2026-01-01", 10, 10, 1),
+            ("B", "2026-01-02", 10, 10, 1),
+        ])
+        for day, nav in (("2026-01-01", "1"), ("2026-01-02", "1.2"), ("2026-01-03", "1.3")):
+            market.manual("000001", day, nav=nav)
+        rows = list(history.timeline("2026-01-01", "2026-01-03", fund="000001"))
+        self.assertEqual([delta["daily_profit"] for _, delta in rows], [None, None, Decimal("2")])
+        self.assertTrue(all(row.holding_observed for row, _ in rows))
+        self.assertEqual(history.changes("2026-01-02", fund="000001", platform="A")["daily_profit"], 2)
+
     def test_daily_profit_is_unavailable_without_a_previous_valuation(self):
         store = Store(":memory:")
         self.addCleanup(store.db.close)

@@ -10,7 +10,7 @@ from scheduler import today
 from ui_common import ISO_DATE, attempt, button, date_editor, display_time, fmt, populate, table
 
 COLORS = ("#54dfc0", "#78a6ff", "#f6bb79", "#be9fff", "#ed95ac")
-DAILY_PROFIT_HINT = "当日持仓市值减去前一天持仓市值"
+DAILY_PROFIT_HINT = "当日持仓市值减去前一天持仓市值。录入初始持仓的日期不计算当日收益。"
 
 
 class Trend(QWidget):

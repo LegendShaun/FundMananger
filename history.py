@@ -26,6 +26,7 @@ class Snapshot:
     cumulative: Decimal | None
     cumulative_pct: Decimal | None
     holding_observed: bool
+    opening_balance_added: bool = False
 
 
 def ratio(numerator, denominator):
@@ -91,10 +92,13 @@ class History:
         finish = date.fromisoformat(end)
         while current <= finish:
             day = current.isoformat()
-            holding_observed = False
+            holding_observed = opening_balance_added = False
             while pending and pending[0] <= day:
-                holding_observed |= pending[0] == day
+                is_current_day = pending[0] == day
+                holding_observed |= is_current_day
                 for event in pending[1]:
+                    if is_current_day and event["kind"] == "initial":
+                        opening_balance_added = True
                     self.ledger.apply(event, accounts, rules, {})
                 pending = next(groups, None)
             nav, nav_day = quote(fund, day)
@@ -120,7 +124,7 @@ class History:
             yield Snapshot(day, shares, cost, cost / shares if shares else None, nav, nav_day,
                            None if unpriced else value, unrealized, ratio(unrealized, cost),
                            invested, proceeds, dividends, realized, cumulative,
-                           ratio(cumulative, invested - proceeds), holding_observed)
+                           ratio(cumulative, invested - proceeds), holding_observed, opening_balance_added)
             if current == finish:
                 break
             current += timedelta(days=1)
@@ -152,6 +156,8 @@ class History:
                                ("investment_profit", "cumulative")):
                 before, after = getattr(previous, field, None), getattr(current, field)
                 differences[key] = after - before if before is not None and after is not None else None
+            if current.opening_balance_added:
+                differences["daily_profit"] = None
             yield current, differences
             previous = current
 
