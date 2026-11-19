@@ -1,5 +1,6 @@
-from PySide6.QtWidgets import QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLineEdit, QSpinBox
+from PySide6.QtWidgets import QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit, QSpinBox
 
+from direct_sources import direct_source
 from ui_common import ISO_DATE, attempt, date_editor
 
 FREQUENCIES = {"每日": "daily", "每周": "weekly", "每月": "monthly"}
@@ -7,7 +8,7 @@ WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日"
 
 
 class PlanForm(QDialog):
-    def __init__(self, parent, title, values, save, *, start_day=None):
+    def __init__(self, parent, title, values, save, *, start_day=None, fund_code=None):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setMinimumWidth(460)
@@ -21,6 +22,12 @@ class PlanForm(QDialog):
             ("amount", "投入金额", ""),
         ):
             self.add_input(key, label, values.get(key, default))
+
+        self.fund_code = fund_code
+        self.market_source = QLabel()
+        self.form.addRow("行情来源", self.market_source)
+        self.inputs["platform"].textChanged.connect(self.update_source)
+        self.update_source(self.inputs["platform"].text())
 
         self.start_day = date_editor(start_day)
         self.form.addRow("生效日期", self.start_day)
@@ -73,6 +80,10 @@ class PlanForm(QDialog):
         editor.setCurrentIndex(max(0, editor.findData(value)))
         self.form.addRow(label, editor)
         return editor
+
+    def update_source(self, platform):
+        source = direct_source(self.fund_code, platform)
+        self.market_source.setText(source.name if source is not None else "通用数据源")
 
     def update_frequency(self):
         frequency = self.frequency.currentData()

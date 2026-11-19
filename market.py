@@ -240,7 +240,7 @@ class Market:
                     or rule.state not in {"open", "closed", "limited"}
                     or (limit is not None and (limit <= 0 or rule.state != "limited"))):
                 raise ValueError("申购状态或限额无效")
-            rules[key] = (rule.state, str(limit.normalize()) if limit is not None else None)
+            rules[key] = (rule.state, str(limit.normalize()) if limit is not None else None, rule.observed_only)
         return rules
 
     @staticmethod
@@ -305,12 +305,14 @@ class Market:
                           nav_source, status_source, nav.published if nav else None)
                 db.execute("DELETE FROM quote_conflicts WHERE fund=? AND day=?", (code, day))
             for key, observed in purchase_rules.items():
-                if len(observed) > 1:
+                observed_only = min(terms[2] for terms in observed)
+                comparable = [(terms, source) for terms, source in observed.items() if terms[2] == observed_only]
+                if len(comparable) > 1:
                     db.execute("DELETE FROM subscription_rules WHERE fund=? AND day=? AND platform=?", key)
                     errors.append(f"{code} / {key[1]} 申购规则来源不一致")
                     continue
-                (state, limit), source = next(iter(observed.items()))
-                self.save_purchase_rule(db, *key, state, limit, source)
+                (state, limit, _), source = comparable[0]
+                self.save_purchase_rule(db, *key, state, limit, source, observed_only=observed_only)
         return errors
 
     @staticmethod
@@ -378,10 +380,11 @@ class Market:
             self.ledger.audit(db, "nav", f"{code}/{quote.day}", dict(old) if old else None,
                               dict(self.metadata(db, code, quote.day)))
 
-    def update_all(self, sources, end=None, *, codes=None):
+    def update_all(self, sources, end=None, *, codes=None, direct_sources=None):
         end = end or today()
         cutoff = (end - timedelta(days=30)).isoformat()
         sources = tuple(sources)
+        direct_sources = direct_sources or {}
         errors = []
         selected_codes = [row[0] for row in self.store.db.execute("SELECT code FROM funds ORDER BY position")
                           if codes is None or row[0] in codes]
@@ -407,5 +410,6 @@ class Market:
                     UNION ALL SELECT day FROM market_days WHERE fund=?
                 )
             """, (code, code, code, code)).fetchone()
-            errors.extend(self.refresh(code, min(starts[0] or cutoff, cutoff), end.isoformat(), sources))
+            active = (*sources, *direct_sources.get(code, ()))
+            errors.extend(self.refresh(code, min(starts[0] or cutoff, cutoff), end.isoformat(), active))
         return errors

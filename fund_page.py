@@ -498,7 +498,7 @@ class FundDetail(QWidget):
         dialog = PlanForm(
             self, "修改定投计划" if plan_id else "创建定投计划", values,
             lambda entry: self.app.plans.save(self.code, plan=plan_id, **entry),
-            start_day=local_day(values["created"]).isoformat() if plan_id else None,
+            start_day=local_day(values["created"]).isoformat() if plan_id else None, fund_code=self.code,
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.on_quote_refresh(self.code)
@@ -532,7 +532,8 @@ class FundDetail(QWidget):
             return result["nav"] if result else None
 
         dialog = CorrectionForm(
-            parent, row, local_nav, lambda day, callback: self.lookup_nav(code, day, callback),
+            parent, row, local_nav,
+            lambda day, callback: self.lookup_nav(code, day, callback, platform=row["platform"]),
             lambda entry: self.app.ledger.correct_execution(row["plan"], row["day"], **entry),
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:

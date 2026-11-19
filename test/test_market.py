@@ -1,8 +1,11 @@
+from datetime import date
 from decimal import Decimal
 import unittest
 from unittest.mock import patch
 
+from application import Application
 from dca import Plans
+from direct_sources import DachengDirect, plan_sources
 from fund_store import Store
 from ledger import Ledger
 from market import Eastmoney, Feed, JsonSource, Market, Quote
@@ -68,7 +71,6 @@ class MarketTests(unittest.TestCase):
                 {"FSRQ":"2026-11-20","DWJZ":"2","SGZT":"限制大额申购"}
             ]}}"""
 
-        from datetime import date
         with patch("market.today", return_value=date.fromisoformat(day)), patch("market.download", side_effect=response):
             self.assertEqual(market.update_all([Eastmoney()]), [])
         self.assertEqual(sim.check(accepted, day, 1), "filled")
@@ -109,3 +111,45 @@ class MarketTests(unittest.TestCase):
         })
         with self.assertRaises(ValueError):
             source.parse_limit("017641 具体规则以交易页面为准")
+
+    def test_official_sources_follow_saved_plan_fund_and_purchase_platform(self):
+        app = Application(":memory:")
+        self.addCleanup(app.close)
+        for code in ("000834", "017641", "000001"):
+            app.store.save_fund(code, code)
+        platform = "大成基金APP"
+        plan = app.plans.save("000834", platform=platform, amount=100)
+        app.plans.save("017641", platform="支付宝", amount=10)
+        app.plans.save("000001", platform="大成基金", amount=100)
+        direct = plan_sources(app.store.db)
+        self.assertEqual(set(direct), {"000834"})
+        self.assertIsInstance(direct["000834"][0], DachengDirect)
+        self.assertEqual(direct["000834"][0].platform, platform)
+
+        app.plans.save("000834", plan=plan, platform="支付宝")
+        self.assertEqual(plan_sources(app.store.db), {})
+        plan = app.store.db.execute("SELECT id FROM plans WHERE fund='017641'").fetchone()[0]
+        app.plans.save("017641", plan=plan, platform="摩根资产管理")
+        self.assertIsInstance(plan_sources(app.store.db)["017641"][0], MorganDirect)
+
+    def test_dacheng_direct_limit_is_saved_for_the_query_day_only(self):
+        app = Application(":memory:")
+        self.addCleanup(app.close)
+        code = "000834"
+        day = date(2026, 11, 20)
+        app.store.save_fund(code, code)
+        plan = app.plans.save(code, platform="大成基金", amount=100, confirmation_days=0)
+        markup = """<li data-value-fund_code="000835">A/C各限额10元，支持日定投</li>
+                    <li data-value-fund_code="000834"><p>A/C各限额100元，支持日定投</p></li>"""
+        with patch("direct_sources.today", return_value=day), patch("direct_sources.download", return_value=markup):
+            self.assertFalse(app.market.update_all([], end=day, direct_sources=plan_sources(app.store.db)))
+        db = app.store.db
+        row, = db.execute("SELECT * FROM subscription_rules").fetchall()
+        self.assertEqual((row["day"], row["platform"], row["source"], row["observed_only"]),
+                         (day.isoformat(), "大成基金", "大成基金官网", 1))
+        self.assertEqual(Decimal(row["daily_limit"]), 100)
+        app.simulation.record_market_day(code, day.isoformat(), nav=5)
+        self.assertEqual(app.simulation.check(plan, day.isoformat(), 1), "pending")
+        with app.store.write() as db:
+            app.market.save_purchase_rule(db, code, day.isoformat(), "", "limited", None, "Dated evidence")
+        self.assertEqual(app.simulation.check(plan, day.isoformat(), 1), "filled")

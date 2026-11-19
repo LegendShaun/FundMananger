@@ -13,11 +13,11 @@ from application import Application, backup_directory, default_db, preferred_db
 from backup import Backups
 from dashboard import Dashboard
 from dca_overview import DcaOverview
+from direct_sources import direct_source, plan_sources
 from data_page import DataPage, SettingsPage
 from fund_page import FundPage
 from holding_form import InitialHoldingForm
 from market import Eastmoney, EastmoneyArchive, JsonSource, Market
-from morgan import MorganDirect
 from scheduler import CHINA, today
 from ui_common import Work, attempt
 
@@ -46,7 +46,6 @@ def sources(config):
         active.append(JsonSource(config["backup_source"]))
     elif active:
         active.append(EastmoneyArchive())
-    active.append(MorganDirect())
     return active
 
 
@@ -179,10 +178,13 @@ class Window(QMainWindow):
         if self.start_work(task, done):
             self.statusBar().showMessage("正在查询基金档案…", 5000)
 
-    def lookup_nav(self, code, day, callback):
+    def lookup_nav(self, code, day, callback, *, platform=None):
         if self.busy():
             return False
         active = sources(self.app.settings())
+        official = direct_source(code, platform)
+        if official is not None:
+            active.append(official)
         return self.start_work(lambda: Market.lookup_nav(code, day, active), callback)
 
     def poll(self, forced=False, *, codes=None):
@@ -200,8 +202,11 @@ class Window(QMainWindow):
             try:
                 errors = []
                 active = sources(config)
-                if remote and active:
-                    errors.extend(app.market.update_all(active, codes=codes))
+                official = plan_sources(app.store.db) if remote else {}
+                if codes is not None:
+                    official = {code: direct for code, direct in official.items() if code in codes}
+                if remote and (active or official):
+                    errors.extend(app.market.update_all(active, codes=codes, direct_sources=official))
                     app.set_settings({"last_refresh": datetime.now(CHINA).isoformat(timespec="minutes"),
                                       "refresh_error": "\n".join(errors[:12])})
                 elif forced or codes is not None:
