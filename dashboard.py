@@ -120,6 +120,7 @@ class Dashboard(QWidget):
                 value = QLabel("—")
                 value.setObjectName("metric")
                 if key == "daily_profit":
+                    self.daily_profit_caption = caption
                     value.setToolTip(DAILY_PROFIT_HINT)
                 summary.addWidget(caption, row * 2, column)
                 summary.addWidget(value, row * 2 + 1, column)
@@ -184,11 +185,16 @@ class Dashboard(QWidget):
         filters = dict(fund=self.fund.currentData(), platform=self.platform.currentData())
         timeline = list(self.app.history.timeline(start, end, **filters))
         row, changes = timeline[-1]
+        observed = [(sample, delta) for sample, delta in timeline if sample.holding_observed]
+        daily_profit = None
+        caption = "当日收益"
+        if observed:
+            latest, latest_changes = observed[-1]
+            daily_profit = latest_changes["daily_profit"]
+            caption = f"当日收益（{display_time(latest.day)}）"
+        self.daily_profit_caption.setText(caption)
         for key, metric in self.metrics.items():
-            if key == "daily_profit":
-                value = changes["daily_profit"] if row.holding_observed else None
-            else:
-                value = getattr(row, key)
+            value = daily_profit if key == "daily_profit" else getattr(row, key)
             if key in {"shares", "average"} and filters["fund"] is None:
                 value = None
             metric.setText(fmt(value, 4 if key in {"nav", "average"} else 2)
@@ -215,7 +221,7 @@ class Dashboard(QWidget):
         daily_rows = [
             (display_time(sample.day), fmt(delta["daily_profit"]), fmt(sample.cumulative),
              fmt(delta["invested"]), fmt(sample.value))
-            for sample, delta in reversed(timeline) if sample.holding_observed
+            for sample, delta in reversed(observed)
         ]
         populate(self.daily_table, daily_rows)
         self.daily_empty.setVisible(not daily_rows)
