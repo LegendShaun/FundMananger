@@ -1,6 +1,8 @@
 from datetime import date
+from decimal import Decimal
 import unittest
 
+from application import Application
 from dca import Plans
 from fund_store import Store
 from scheduler import Scheduler
@@ -58,3 +60,31 @@ class SchedulerTests(unittest.TestCase):
         sim.record_market_day("000001", "2026-03-01", subscription_open=True, nav=2)
         self.assertEqual(scheduler.run(date(2026, 3, 5)), {(plan, date(2026, 3, 1)): "filled"})
         self.assertEqual(scheduler.run(date(2026, 3, 5)), {})
+
+    def test_moved_applications_use_original_plan_date_and_corrected_nav(self):
+        app = Application(":memory:")
+        self.addCleanup(app.close)
+        planned = "2026-11-19"
+        applied = "2026-11-18"
+        for code in ("000001", "000002"):
+            app.store.save_fund(code, "Fund")
+            app.simulation.record_market_day(code, applied, subscription_open=True, nav=5)
+            app.simulation.record_market_day(code, planned, nav=4)
+        pending = app.plans.save("000001", platform="A", amount=100)
+        filled = app.plans.save("000002", platform="A", amount=100, confirmation_days=0)
+        with app.store.write() as db:
+            created = "2026-11-19T00:00:00+00:00"
+            db.execute("UPDATE plans SET created=?", (created,))
+            db.execute("UPDATE plan_versions SET effective=?", (created,))
+            db.execute("UPDATE plan_events SET effective=?", (created,))
+        self.assertEqual(app.simulation.check(pending, planned, 1), "pending")
+        app.simulation.record_market_day("000002", planned, subscription_open=True)
+        self.assertEqual(app.simulation.check(filled, planned, 1), "filled")
+
+        self.assertEqual(app.ledger.change_simulation_application_dates(applied), 2)
+        self.assertEqual(app.ledger.change_simulation_application_dates(applied), 0)
+        self.assertEqual(app.scheduler.run(date.fromisoformat(planned)), {(pending, date.fromisoformat(planned)): "filled"})
+        actual = app.store.db.execute("SELECT day, application_day, confirmed, nav, shares FROM executions ORDER BY plan")
+        self.assertEqual([tuple(row) for row in actual], [(planned, applied, planned, "5", "20.00")] * 2)
+        self.assertEqual(app.ledger.events(fund="000001")[0]["day"], applied)
+        self.assertEqual(app.history.at(planned, fund="000002").shares, Decimal("20.00"))

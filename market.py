@@ -259,7 +259,7 @@ class Market:
                     SELECT e.*,v.amount,v.rate,v.discount,v.fixed_fee FROM executions e
                     JOIN plans p ON p.id=e.plan
                     JOIN plan_versions v ON v.plan=e.plan AND v.version=e.version
-                    WHERE p.fund=? AND e.day=? AND e.status='filled'
+                    WHERE p.fund=? AND COALESCE(e.application_day,e.day)=? AND e.status='filled'
                 """, (code, quote.day)).fetchall()
                 for fill in fills:
                     if Decimal(fill["nav"]) == Decimal(quote.nav):

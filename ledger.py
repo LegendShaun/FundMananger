@@ -4,6 +4,7 @@ from decimal import Decimal
 import json
 
 from fund_store import decimal, initial_values, positive_shares, round_shares
+from simulation import subscription
 
 ZERO = Decimal(0)
 
@@ -203,6 +204,64 @@ class Ledger:
             self.replay(fund=original["fund"])
             self.audit(db, "simulation", f"{plan}/{execution_day}", dict(previous or original), replacement)
 
+    def change_simulation_application_dates(self, day):
+        day = day_string(day)
+        with self.store.write() as db:
+            rows = db.execute("""
+                SELECT e.*,p.fund,v.amount,v.rate,v.discount,v.fixed_fee,m.nav new_nav,x.day conflict,
+                       o.day override_day,o.failed override_failed,o.confirmed override_confirmation,
+                       o.amount override_amount,o.fee override_fee
+                FROM executions e JOIN plans p ON p.id=e.plan
+                JOIN plan_versions v ON v.plan=e.plan AND v.version=e.version
+                LEFT JOIN execution_overrides o ON o.plan=e.plan AND o.execution_day=e.day
+                LEFT JOIN market_days m ON m.fund=p.fund AND m.day=?
+                LEFT JOIN quote_conflicts x ON x.fund=p.fund AND x.day=?
+                WHERE COALESCE(o.day,e.application_day,e.day)<>?
+            """, (day, day, day)).fetchall()
+            for row in rows:
+                self.move_simulation_application(db, row, day)
+            for fund in {row["fund"] for row in rows}:
+                self.replay(fund=fund)
+            return len(rows)
+
+    def move_simulation_application(self, db, row, day):
+        key = row["plan"], row["day"]
+        old_day = row["override_day"] or row["application_day"] or row["day"]
+        if row["status"] == "filled":
+            confirmed = ((row["override_confirmation"] or row["override_day"]) if row["override_day"]
+                         else row["confirmed"] or old_day)
+            if day > confirmed:
+                raise ValueError(f'{row["fund"]} 的申购日期不能晚于原确认日期')
+            if row["override_failed"]:
+                db.execute("UPDATE execution_overrides SET day=?,confirmed=? WHERE plan=? AND execution_day=?",
+                           (day, confirmed, *key))
+            else:
+                nav = row["new_nav"]
+                if nav is None or row["conflict"]:
+                    raise ValueError(f'{row["fund"]} 缺少 {day} 可用的单位净值')
+                amount = row["override_amount"] if row["override_day"] else row["amount"]
+                fixed_fee = row["override_fee"] if row["override_day"] else row["fixed_fee"]
+                fee, shares = subscription(amount, row["rate"], row["discount"], nav, fixed_fee)
+                shares = positive_shares(shares)
+                if row["override_day"]:
+                    db.execute("""
+                        UPDATE execution_overrides SET day=?,nav=?,fee=?,shares=?,confirmed=?
+                        WHERE plan=? AND execution_day=?
+                    """, (day, nav, str(fee), str(shares), confirmed, *key))
+                else:
+                    db.execute("""
+                        UPDATE executions SET application_day=?,nav=?,fee=?,shares=?,confirmed=?
+                        WHERE plan=? AND day=?
+                    """, (day, nav, str(fee), str(shares), confirmed, *key))
+        elif row["status"] == "failed":
+            db.execute("UPDATE executions SET application_day=? WHERE plan=? AND day=?", (day, *key))
+        else:
+            db.execute("""
+                UPDATE executions SET application_day=?,status='pending',nav=NULL,fee=NULL,shares=NULL,confirmed=NULL
+                WHERE plan=? AND day=?
+            """, (day, *key))
+        self.audit(db, "simulation_application_day", f"{key[0]}/{key[1]}", {"day": old_day}, {"day": day})
+
     def events(self, *, fund=None, platform=None, through="9999-12-31"):
         return self.store.db.execute("""
             WITH events AS (
@@ -210,8 +269,8 @@ class Ledger:
                        NULL nav,shares,NULL fee,NULL schedule,0 ordinal,'initial' source,1 shares_rounded
                 FROM initial_holdings
                 UNION ALL
-                SELECT p.fund,COALESCE(o.platform,v.platform),'buy',COALESCE(o.day,e.day),
-                       COALESCE(o.confirmed,o.day,e.confirmed,e.day),COALESCE(o.amount,v.amount),COALESCE(o.nav,e.nav),
+                SELECT p.fund,COALESCE(o.platform,v.platform),'buy',COALESCE(o.day,e.application_day,e.day),
+                       COALESCE(o.confirmed,o.day,e.confirmed,e.application_day,e.day),COALESCE(o.amount,v.amount),COALESCE(o.nav,e.nav),
                        COALESCE(o.shares,e.shares),COALESCE(o.fee,e.fee),NULL,e.plan,
                        'simulation/'||e.plan||'/'||e.day,1
                 FROM executions e JOIN plans p ON p.id=e.plan

@@ -57,7 +57,7 @@ class History:
                 SELECT min(day) day FROM market_days WHERE nav IS NOT NULL
                 UNION ALL SELECT min(confirmed) FROM transactions
                 UNION ALL SELECT min(day) FROM initial_holdings
-                UNION ALL SELECT min(day) FROM executions WHERE status='filled'
+                UNION ALL SELECT min(COALESCE(application_day,day)) FROM executions WHERE status='filled'
                 UNION ALL SELECT min(day) FROM execution_overrides WHERE failed=0
             )
         """).fetchone()[0]

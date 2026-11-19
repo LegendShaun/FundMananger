@@ -39,8 +39,9 @@ def execution_status(row):
 
 def execution_rows(db, fund=None):
     return db.execute("""
-        SELECT p.fund, f.name fund_name, e.*, o.plan overridden, o.failed, COALESCE(o.day,e.day) actual_day,
-            COALESCE(o.confirmed,o.day,e.confirmed,e.day) actual_confirmation,
+        SELECT p.fund, f.name fund_name, e.*, o.plan overridden, o.failed,
+            COALESCE(o.day,e.application_day,e.day) actual_day,
+            COALESCE(o.confirmed,o.day,e.confirmed,e.application_day,e.day) actual_confirmation,
             COALESCE(o.amount,v.amount) amount, COALESCE(o.platform,v.platform) platform,
             COALESCE(o.nav,e.nav) actual_nav, COALESCE(o.shares,e.shares) actual_shares,
             COALESCE(o.fee,e.fee) actual_fee, m.nav market_nav, x.day IS NOT NULL AS conflict,
@@ -49,15 +50,15 @@ def execution_rows(db, fund=None):
         JOIN funds f ON f.code=p.fund
         JOIN plan_versions v ON v.plan=e.plan AND v.version=e.version
         LEFT JOIN execution_overrides o ON o.plan=e.plan AND o.execution_day=e.day
-        LEFT JOIN market_days m ON m.fund=p.fund AND m.day=e.day
-        LEFT JOIN quote_conflicts x ON x.fund=p.fund AND x.day=e.day
+        LEFT JOIN market_days m ON m.fund=p.fund AND m.day=COALESCE(o.day,e.application_day,e.day)
+        LEFT JOIN quote_conflicts x ON x.fund=p.fund AND x.day=COALESCE(o.day,e.application_day,e.day)
         WHERE (? IS NULL OR p.fund=?) ORDER BY e.day DESC,e.plan DESC
     """, (fund, fund)).fetchall()
 
 
 def execution_cells(row):
     completed = row["status"] == "filled" and not row["failed"]
-    purchased = row["status"] != "failed" and not row["failed"]
+    purchased = row["actual_day"] != row["day"] or (row["status"] != "failed" and not row["failed"])
     return (
         row["plan"], row["version"], display_time(row["day"]),
         display_time(row["actual_day"]) if purchased else None,

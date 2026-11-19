@@ -30,6 +30,7 @@ class BackupTests(unittest.TestCase):
             self.backups.backup_sqlite(path)
             with closing(sqlite3.connect(path)) as source, source:
                 source.execute("ALTER TABLE transactions DROP COLUMN shares_rounded")
+                source.execute("ALTER TABLE executions DROP COLUMN application_day")
                 source.execute("PRAGMA user_version = 3")
                 source.execute("""
                     INSERT INTO transactions(fund,platform,kind,day,confirmed,amount,nav,shares,fee)

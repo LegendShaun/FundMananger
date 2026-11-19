@@ -4,7 +4,7 @@ from fund_store import decimal, positive_shares, round_shares
 EXECUTION_SCHEMA = """
     plan INTEGER NOT NULL, day TEXT NOT NULL, version INTEGER NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('pending','waiting_nav','waiting_confirmation','failed','filled')),
-    nav TEXT, fee TEXT, shares TEXT, confirmed TEXT,
+    nav TEXT, fee TEXT, shares TEXT, confirmed TEXT, application_day TEXT,
     PRIMARY KEY(plan,day), FOREIGN KEY(plan,version) REFERENCES plan_versions(plan,version)
 """
 
@@ -69,17 +69,23 @@ class Simulation:
 
     def upgrade_executions(self):
         db = self.store.db
-        if any(row[1] == "confirmed" for row in db.execute("PRAGMA table_info(executions)")):
+        columns = {row[1] for row in db.execute("PRAGMA table_info(executions)")}
+        if "confirmed" in columns:
+            if "application_day" not in columns:
+                with self.store.write():
+                    self.add_application_day(db)
             return
         # Recreate the old status constraint while keeping primary keys for existing corrections.
         db.execute("PRAGMA foreign_keys = OFF")
         try:
             with self.store.write():
                 if any(row[1] == "confirmed" for row in db.execute("PRAGMA table_info(executions)")):
+                    self.add_application_day(db)
                     return
                 db.execute(f"CREATE TABLE executions_new ({EXECUTION_SCHEMA})")
                 db.execute("""
-                    INSERT INTO executions_new SELECT plan,day,version,status,nav,fee,shares,
+                    INSERT INTO executions_new(plan,day,version,status,nav,fee,shares,confirmed)
+                    SELECT plan,day,version,status,nav,fee,shares,
                     CASE WHEN status='filled' THEN day END FROM executions
                 """)
                 db.execute("DROP TABLE executions")
@@ -88,6 +94,11 @@ class Simulation:
                     db.execute("DELETE FROM daily_snapshots")
         finally:
             db.execute("PRAGMA foreign_keys = ON")
+
+    @staticmethod
+    def add_application_day(db):
+        if not any(row[1] == "application_day" for row in db.execute("PRAGMA table_info(executions)")):
+            db.execute("ALTER TABLE executions ADD COLUMN application_day TEXT")
 
     @staticmethod
     def confirmation_day(db, fund, day, through, delay):
@@ -118,11 +129,12 @@ class Simulation:
     def check(self, plan, day, version, *, known_closed=False, through=None):
         day = date.fromisoformat(day).isoformat()
         through = date.fromisoformat(str(through)).isoformat() if through is not None else day
-        if through < day:
-            raise ValueError("确认检查日期不能早于申购日期")
         with self.store.write() as db:
-            previous = db.execute("SELECT status FROM executions WHERE plan=? AND day=?",
+            previous = db.execute("SELECT status,application_day FROM executions WHERE plan=? AND day=?",
                                   (plan, day)).fetchone()
+            application_day = (previous["application_day"] if previous else None) or day
+            if through < application_day:
+                raise ValueError("确认检查日期不能早于申购日期")
             if previous and previous["status"] in ("filled", "failed"):
                 return previous["status"]
             terms = db.execute("""
@@ -130,7 +142,7 @@ class Simulation:
                 JOIN plans p ON p.id=v.plan
                 LEFT JOIN market_days m ON m.fund=p.fund AND m.day=?
                 WHERE v.plan=? AND v.version=?
-            """, (day, plan, version)).fetchone()
+            """, (application_day, plan, version)).fetchone()
             if terms is None:
                 raise ValueError("Unknown plan version")
             conflict_table = db.execute(
@@ -138,7 +150,7 @@ class Simulation:
             conflict = conflict_table and db.execute("""
                 SELECT 1 FROM quote_conflicts c JOIN plans p ON p.fund=c.fund
                 WHERE p.id=? AND c.day=?
-            """, (plan, day)).fetchone()
+            """, (plan, application_day)).fetchone()
             status = "pending"
             fee = shares = nav = confirmed = None
             if not conflict and (terms["subscription_open"] == 0
@@ -153,12 +165,14 @@ class Simulation:
                     if not quantity:
                         status = "failed"
                     else:
-                        confirmed = self.confirmation_day(db, terms["fund"], day, through, terms["confirmation_days"])
+                        confirmed = self.confirmation_day(db, terms["fund"], application_day, through,
+                                                          terms["confirmation_days"])
                         status = "waiting_confirmation" if confirmed is None else "filled"
                         if confirmed is not None:
                             fee, shares = calculated_fee, quantity
             db.execute("""
-                INSERT INTO executions VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(plan,day) DO UPDATE SET
+                INSERT INTO executions(plan,day,version,status,nav,fee,shares,confirmed) VALUES (?,?,?,?,?,?,?,?)
+                ON CONFLICT(plan,day) DO UPDATE SET
                     version=excluded.version,status=excluded.status,nav=excluded.nav,
                     fee=excluded.fee,shares=excluded.shares,confirmed=excluded.confirmed
                 WHERE executions.version IS NOT excluded.version OR executions.status IS NOT excluded.status
