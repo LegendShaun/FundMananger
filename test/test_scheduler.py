@@ -39,6 +39,21 @@ class SchedulerTests(unittest.TestCase):
         app.plans.change_state(plan, "paused")
         self.assertEqual(app.scheduler.run(start), {})
 
+    def test_edit_reuses_plan_and_updates_pending_work_on_the_effective_day(self):
+        app = Application(":memory:")
+        self.addCleanup(app.close)
+        app.store.save_fund("000001", "Fund")
+        current = today()
+        plan = app.plans.save("000001", start_day=current - timedelta(days=1), platform="A", amount=100)
+        app.scheduler.run(current)
+        self.assertEqual(app.plans.save("000001", plan=plan, confirmation_days=2), plan)
+        app.scheduler.run(current)
+        rows = app.store.db.execute("""
+            SELECT e.plan, v.confirmation_days FROM executions e JOIN plan_versions v
+            ON v.plan=e.plan AND v.version=e.version ORDER BY e.day
+        """)
+        self.assertEqual([tuple(row) for row in rows], [(plan, 1), (plan, 2)])
+
     def test_plan_created_before_dawn_uses_the_same_beijing_trading_date(self):
         store = Store(":memory:")
         self.addCleanup(store.db.close)

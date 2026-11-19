@@ -32,7 +32,7 @@ class PlanTests(unittest.TestCase):
         new_plan = plans.save("000001")
         self.assertNotEqual(plan, new_plan)
         self.assertEqual([row[0] for row in store.db.execute(
-            "SELECT amount FROM plan_versions ORDER BY plan,version")], ["100","200","200"])
+            "SELECT amount FROM plan_versions ORDER BY plan,version")], ["200","200"])
 
     def test_merge_keeps_execution_references(self):
         from application import Application
@@ -40,11 +40,15 @@ class PlanTests(unittest.TestCase):
         app = Application(":memory:")
         self.addCleanup(app.close)
         app.store.save_fund("000001", "Fund")
-        plan = app.plans.save("000001", platform="A", amount=100)
+        plan = app.plans.save("000001", platform="A", amount=100, confirmation_days=0)
+        app.simulation.record_market_day("000001", "2026-11-18", subscription_open=True, nav=2)
+        self.assertEqual(app.simulation.check(plan, "2026-11-18", 1), "filled")
         app.plans.save("000001", plan=plan, amount=125)
+        self.assertEqual(app.store.db.execute("SELECT amount FROM plan_versions WHERE version=1").fetchone()[0], "100")
         with app.store.write() as db:
             db.execute("UPDATE plan_versions SET amount='100.00' WHERE version=2")
         app.simulation.check(plan, "2026-11-19", 2)
         self.assertEqual(app.plans.merge_duplicate_versions(), 1)
         self.assertEqual(app.plans.merge_duplicate_versions(), 0)
-        self.assertEqual(app.store.db.execute("SELECT version FROM executions").fetchone()[0], 1)
+        self.assertEqual([row[0] for row in app.store.db.execute(
+            "SELECT version FROM executions ORDER BY day")], [1, 1])

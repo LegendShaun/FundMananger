@@ -57,7 +57,8 @@ class Scheduler:
                 "SELECT day,status,version,application_day FROM executions WHERE plan=? AND day<=?", (current_plan, through.isoformat()))}
             if plan["archived"]:
                 continue
-            for day, version in self.dates(current_plan, local_day(plan["created"]), through):
+            scheduled = dict(self.dates(current_plan, local_day(plan["created"]), through))
+            for day, version in scheduled.items():
                 if day not in previous:
                     statuses[(current_plan, day)] = self.simulation.check(
                         current_plan, day.isoformat(), version, known_closed=self.is_closed(plan["fund"], day), through=through)
@@ -65,7 +66,10 @@ class Scheduler:
                 if record["status"] in {"pending", "waiting_nav", "waiting_confirmation"}:
                     application_day = date.fromisoformat(record["application_day"]) if record["application_day"] else day
                     if application_day <= through:
+                        version = record["version"]
+                        if record["status"] == "pending" and application_day == day:
+                            version = scheduled.get(day, version)
                         statuses[(current_plan, day)] = self.simulation.check(
-                            current_plan, day.isoformat(), record["version"],
+                            current_plan, day.isoformat(), version,
                             known_closed=self.is_closed(plan["fund"], application_day), through=through)
         return statuses

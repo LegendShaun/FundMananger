@@ -110,13 +110,25 @@ class Plans:
                 db.execute("INSERT INTO plan_events(plan,effective,state) VALUES (?,?,'running')",
                            (plan, min(now, effective).isoformat()))
             else:
-                version = previous["version"] + 1
-                effective = max(now, datetime.fromisoformat(previous["effective"]))
+                version = previous["version"]
+                previous_effective = datetime.fromisoformat(previous["effective"])
+                effective = previous_effective
+                has_executions = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='executions'").fetchone()
+                accepted = has_executions and db.execute("""
+                    SELECT 1 FROM executions WHERE plan=? AND version=? AND status!='pending' LIMIT 1
+                """, (plan, version)).fetchone()
+                if previous_effective.astimezone(CHINA).date() < today or accepted:
+                    version += 1
+                    effective = max(now, previous_effective)
             db.execute("INSERT OR IGNORE INTO platforms VALUES (?)", (platform,))
             db.execute("""
                 INSERT INTO plan_versions(plan,version,effective,platform,amount,frequency,day,rate,
                                           discount,month_end,fixed_fee,confirmation_days)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(plan,version) DO UPDATE SET platform=excluded.platform,amount=excluded.amount,
+                    frequency=excluded.frequency,day=excluded.day,rate=excluded.rate,discount=excluded.discount,
+                    month_end=excluded.month_end,fixed_fee=excluded.fixed_fee,confirmation_days=excluded.confirmation_days
             """, (plan, version, effective.isoformat(), platform, str(amount), frequency, day, str(rate),
                   str(discount), int(bool(options["month_end"])), str(fixed) if fixed is not None else None,
                   confirmation_days))

@@ -11,7 +11,7 @@ from fund_catalog import CACHE_NAME, fetch_catalog, read_catalog
 from fund_form import FundForm
 from holding_form import InitialHoldingForm
 from plan_form import FREQUENCIES, PlanForm
-from scheduler import today
+from scheduler import local_day, today
 from ui_common import ISO_DATE, Work, attempt, button, confirmed, display_time, fields, fmt, fmt_shares, iso, populate, selected, table
 
 STATE = {"running": "运行中", "paused": "已暂停", "ended": "已终止"}
@@ -314,7 +314,7 @@ class FundDetail(QWidget):
             lambda: self.edit_initial_button.setEnabled(selected(self.positions) is not None))
         self.positions.cellDoubleClicked.connect(lambda *_: self.edit_selected_initial())
         self.tab("平台持仓批次", self.positions, button("添加平台初始持仓", self.initial), self.edit_initial_button)
-        self.plans = table(["编号", "版本", "状态", "平台", "金额", "频率", "原费率", "折扣", "固定费", "生效时间", "确认周期"])
+        self.plans = table(["编号", "状态", "平台", "金额", "频率", "原费率", "折扣", "固定费", "生效日期", "确认周期"])
         self.preview = QLabel()
         self.preview.setWordWrap(True)
         self.execution_summary = QLabel()
@@ -362,15 +362,17 @@ class FundDetail(QWidget):
                                    fmt_shares(lot.shares), fmt(lot.cost)) for platform, lot in lots], keys)
         if selected_platform is not None and selected_platform in keys:
             self.positions.selectRow(keys.index(selected_platform))
-        versions = self.db.execute("""
-            SELECT p.state,v.* FROM plans p JOIN plan_versions v ON v.plan=p.id
-            WHERE p.fund=? ORDER BY p.id DESC,v.version DESC
+        plans = self.db.execute("""
+            SELECT p.state,p.created,v.* FROM plans p JOIN plan_versions v ON v.plan=p.id
+            WHERE p.fund=? AND v.version=(SELECT MAX(version) FROM plan_versions WHERE plan=p.id)
+            ORDER BY p.id DESC
         """, (self.code,)).fetchall()
-        populate(self.plans, [(row["plan"], row["version"], STATE[row["state"]], row["platform"], row["amount"],
+        populate(self.plans, [(row["plan"], STATE[row["state"]], row["platform"], row["amount"],
                               next(label for label, key in FREQUENCIES.items() if key == row["frequency"]),
-                              row["rate"] + "%", row["discount"] + " 折", row["fixed_fee"], display_time(row["effective"]), f'T+{row["confirmation_days"]}')
-                             for row in versions], [row["plan"] for row in versions])
-        active = next((row for row in versions if row["state"] == "running"), None)
+                              row["rate"] + "%", row["discount"] + " 折", row["fixed_fee"],
+                              display_time(local_day(row["created"]).isoformat()), f'T+{row["confirmation_days"]}')
+                             for row in plans], [row["plan"] for row in plans])
+        active = next((row for row in plans if row["state"] == "running"), None)
         upcoming = []
         if active and not fund["archived"]:
             start = today() + timedelta(days=1)
@@ -383,7 +385,7 @@ class FundDetail(QWidget):
         recent = next((row for row in records if row["day"] == day), None)
         state = execution_status(recent) if recent else "今日未安排定投"
         self.execution_summary.setText(f"{display_time(day)} · {state}")
-        self.execution_summary.setVisible(bool(versions))
+        self.execution_summary.setVisible(bool(plans))
         self.execution_rows = {f'{row["plan"]}/{row["day"]}': row for row in records}
         populate(self.executions, [execution_cells(row) for row in records], list(self.execution_rows))
         events = self.app.ledger.events(fund=self.code)
@@ -459,7 +461,7 @@ class FundDetail(QWidget):
     def plan(self):
         previous = self.db.execute("""
             SELECT p.state,v.* FROM plans p JOIN plan_versions v ON v.plan=p.id
-            WHERE p.fund=? ORDER BY p.id DESC,v.version DESC LIMIT 1
+            WHERE p.fund=? ORDER BY (p.state!='ended') DESC,p.id DESC,v.version DESC LIMIT 1
         """, (self.code,)).fetchone()
         values = dict(previous) if previous else {}
         plan_id = values.get("plan") if values.get("state") != "ended" else None
@@ -475,7 +477,7 @@ class FundDetail(QWidget):
     def state(self, state):
         plan = selected(self.plans)
         if plan is None:
-            QMessageBox.information(self, "定投计划", "请先选中计划或版本")
+            QMessageBox.information(self, "定投计划", "请先选中计划")
             return
         if state == "ended" and not confirmed(self, "结束定投计划", "确认永久终止所选计划？"):
             return
