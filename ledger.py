@@ -73,6 +73,8 @@ class Ledger:
         with store.write() as db:
             if not any(row[1] == "declared" for row in db.execute("PRAGMA table_info(transactions)")):
                 db.execute("ALTER TABLE transactions ADD COLUMN declared TEXT")
+            if not any(row[1] == "confirmed" for row in db.execute("PRAGMA table_info(execution_overrides)")):
+                db.execute("ALTER TABLE execution_overrides ADD COLUMN confirmed TEXT")
 
     @staticmethod
     def audit(db, subject, target, before, after):
@@ -155,8 +157,12 @@ class Ledger:
             self.replay(fund=fund, platform=platform)
             return transaction
 
-    def correct_execution(self, plan, execution_day, *, platform, day, amount, nav, shares, fee, failed):
+    def correct_execution(self, plan, execution_day, *, platform, day, amount, nav, shares, fee, failed,
+                          confirmed=None):
         execution_day, day = day_string(execution_day), day_string(day)
+        confirmed = day_string(confirmed or day)
+        if confirmed < day:
+            raise ValueError("份额确认日期不能早于申购日期")
         amount, nav, shares, fee = map(decimal, (amount, nav, shares, fee))
         platform = platform.strip()
         if not platform or not amount or not nav or not shares or fee >= amount:
@@ -174,13 +180,13 @@ class Ledger:
             db.execute("INSERT OR IGNORE INTO platforms VALUES (?)", (platform,))
             replacement = dict(plan=plan, execution_day=execution_day, platform=platform, day=day,
                                amount=str(amount), nav=str(nav), shares=str(shares), fee=str(fee),
-                               failed=int(bool(failed)))
+                               failed=int(bool(failed)), confirmed=confirmed)
             db.execute("""
                 INSERT INTO execution_overrides VALUES (:plan,:execution_day,:platform,:day,
-                                                        :amount,:nav,:shares,:fee,:failed)
+                                                        :amount,:nav,:shares,:fee,:failed,:confirmed)
                 ON CONFLICT(plan,execution_day) DO UPDATE SET platform=excluded.platform,day=excluded.day,
                     amount=excluded.amount,nav=excluded.nav,shares=excluded.shares,
-                    fee=excluded.fee,failed=excluded.failed
+                    fee=excluded.fee,failed=excluded.failed,confirmed=excluded.confirmed
             """, replacement)
             self.replay(fund=original["fund"])
             self.audit(db, "simulation", f"{plan}/{execution_day}", dict(previous or original), replacement)
@@ -193,7 +199,7 @@ class Ledger:
                 FROM initial_holdings
                 UNION ALL
                 SELECT p.fund,COALESCE(o.platform,v.platform),'buy',COALESCE(o.day,e.day),
-                       COALESCE(o.day,e.day),COALESCE(o.amount,v.amount),COALESCE(o.nav,e.nav),
+                       COALESCE(o.confirmed,o.day,e.confirmed,e.day),COALESCE(o.amount,v.amount),COALESCE(o.nav,e.nav),
                        COALESCE(o.shares,e.shares),COALESCE(o.fee,e.fee),NULL,e.plan,
                        'simulation/'||e.plan||'/'||e.day
                 FROM executions e JOIN plans p ON p.id=e.plan

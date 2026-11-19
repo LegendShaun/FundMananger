@@ -26,17 +26,21 @@ class SchedulerTests(unittest.TestCase):
         sim.record_market_day("000001", day.isoformat(), subscription_open=True)
         self.assertEqual(scheduler.run(day), {(plan, day): "waiting_nav"})
         sim.record_market_day("000001", day.isoformat(), nav=4)
-        self.assertEqual(scheduler.run(day), {(plan, day): "filled"})
-        row = store.db.execute("SELECT day, nav, shares FROM executions").fetchone()
-        self.assertEqual(tuple(row), (day.isoformat(), "4", "25"))
-        self.assertEqual(scheduler.run(day), {})
+        self.assertEqual(scheduler.run(day), {(plan, day): "waiting_confirmation"})
+        confirmation = date(2026, 11, 20)
+        sim.record_market_day("000001", confirmation.isoformat(), nav=8, subscription_open=False)
+        self.assertEqual(scheduler.run(confirmation)[(plan, day)], "filled")
+        row = store.db.execute("SELECT day, confirmed, nav, shares FROM executions WHERE day=?",
+                               (day.isoformat(),)).fetchone()
+        self.assertEqual(tuple(row), (day.isoformat(), confirmation.isoformat(), "4", "25"))
+        self.assertEqual(scheduler.run(confirmation), {})
 
     def test_pause_skip_resume_and_delayed_nav(self):
         store = Store(":memory:")
         self.addCleanup(store.db.close)
         store.save_fund("000001", "Fund")
         plans = Plans(store)
-        plan = plans.save("000001", platform="A", amount=100)
+        plan = plans.save("000001", platform="A", amount=100, confirmation_days=0)
         sim = Simulation(store)
         scheduler = Scheduler(sim)
         with store.write() as db:

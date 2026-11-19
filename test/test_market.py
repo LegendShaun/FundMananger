@@ -21,7 +21,7 @@ class MarketTests(unittest.TestCase):
         store = Store(":memory:")
         self.addCleanup(store.db.close)
         store.save_fund("000001", "Fund")
-        plan = Plans(store).save("000001", platform="A", amount=100)
+        plan = Plans(store).save("000001", platform="A", amount=100, confirmation_days=0)
         simulation = Simulation(store)
         ledger = Ledger(store)
         market = Market(ledger)

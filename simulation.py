@@ -1,6 +1,13 @@
 from datetime import date
 from fund_store import decimal
 
+EXECUTION_SCHEMA = """
+    plan INTEGER NOT NULL, day TEXT NOT NULL, version INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending','waiting_nav','waiting_confirmation','failed','filled')),
+    nav TEXT, fee TEXT, shares TEXT, confirmed TEXT,
+    PRIMARY KEY(plan,day), FOREIGN KEY(plan,version) REFERENCES plan_versions(plan,version)
+"""
+
 
 def subscription(amount, rate, discount, nav, fixed_fee=None):
     amount, rate, discount, nav = map(decimal, (amount, rate, discount, nav))
@@ -18,19 +25,48 @@ def subscription(amount, rate, discount, nav, fixed_fee=None):
 class Simulation:
     def __init__(self, store):
         self.store = store
-        store.db.executescript("""
-            CREATE TABLE IF NOT EXISTS executions (
-                plan INTEGER NOT NULL, day TEXT NOT NULL, version INTEGER NOT NULL,
-                status TEXT NOT NULL CHECK(status IN ('pending','waiting_nav','failed','filled')),
-                nav TEXT, fee TEXT, shares TEXT,
-                PRIMARY KEY(plan,day), FOREIGN KEY(plan,version) REFERENCES plan_versions(plan,version)
-            );
+        store.db.executescript(f"""
+            CREATE TABLE IF NOT EXISTS executions ({EXECUTION_SCHEMA});
             CREATE TABLE IF NOT EXISTS market_days (
                 fund TEXT NOT NULL REFERENCES funds(code), day TEXT NOT NULL,
                 subscription_open INTEGER CHECK(subscription_open IN (0,1)),
                 nav TEXT, PRIMARY KEY(fund,day)
             );
         """)
+        self.upgrade_executions()
+
+    def upgrade_executions(self):
+        db = self.store.db
+        if any(row[1] == "confirmed" for row in db.execute("PRAGMA table_info(executions)")):
+            return
+        # Recreate the old status constraint while keeping primary keys for existing corrections.
+        db.execute("PRAGMA foreign_keys = OFF")
+        try:
+            with self.store.write():
+                if any(row[1] == "confirmed" for row in db.execute("PRAGMA table_info(executions)")):
+                    return
+                db.execute(f"CREATE TABLE executions_new ({EXECUTION_SCHEMA})")
+                db.execute("""
+                    INSERT INTO executions_new SELECT plan,day,version,status,nav,fee,shares,
+                    CASE WHEN status='filled' THEN day END FROM executions
+                """)
+                db.execute("DROP TABLE executions")
+                db.execute("ALTER TABLE executions_new RENAME TO executions")
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='daily_snapshots'").fetchone():
+                    db.execute("DELETE FROM daily_snapshots")
+        finally:
+            db.execute("PRAGMA foreign_keys = ON")
+
+    @staticmethod
+    def confirmation_day(db, fund, day, through, delay):
+        if delay == 0:
+            return day
+        observed = db.execute("""
+            SELECT day FROM market_days WHERE fund=? AND day>? AND day<=?
+                AND (nav IS NOT NULL OR subscription_open=1)
+            ORDER BY day LIMIT 1 OFFSET ?
+        """, (fund, day, through, delay - 1)).fetchone()
+        return observed["day"] if observed else None
 
     def record_market_day(self, fund, day, *, subscription_open=None, nav=None):
         day = date.fromisoformat(day).isoformat()
@@ -47,15 +83,18 @@ class Simulation:
                     nav=COALESCE(excluded.nav,market_days.nav)
             """, (fund, day, subscription_open, str(nav) if nav is not None else None))
 
-    def check(self, plan, day, version, *, known_closed=False):
+    def check(self, plan, day, version, *, known_closed=False, through=None):
         day = date.fromisoformat(day).isoformat()
+        through = date.fromisoformat(str(through)).isoformat() if through is not None else day
+        if through < day:
+            raise ValueError("确认检查日期不能早于申购日期")
         with self.store.write() as db:
             previous = db.execute("SELECT status FROM executions WHERE plan=? AND day=?",
                                   (plan, day)).fetchone()
             if previous and previous["status"] in ("filled", "failed"):
                 return previous["status"]
             terms = db.execute("""
-                SELECT v.*, m.subscription_open, m.nav FROM plan_versions v
+                SELECT v.*, p.fund, m.subscription_open, m.nav FROM plan_versions v
                 JOIN plans p ON p.id=v.plan
                 LEFT JOIN market_days m ON m.fund=p.fund AND m.day=?
                 WHERE v.plan=? AND v.version=?
@@ -69,7 +108,7 @@ class Simulation:
                 WHERE p.id=? AND c.day=?
             """, (plan, day)).fetchone()
             status = "pending"
-            fee = shares = nav = None
+            fee = shares = nav = confirmed = None
             if not conflict and (terms["subscription_open"] == 0
                                  or (terms["subscription_open"] is None and known_closed)):
                 status = "failed"
@@ -77,16 +116,20 @@ class Simulation:
                 status = "waiting_nav"
                 if terms["nav"] is not None:
                     nav = terms["nav"]
-                    fee, shares = subscription(terms["amount"], terms["rate"], terms["discount"],
-                                               nav, terms["fixed_fee"])
-                    status = "filled"
+                    confirmed = self.confirmation_day(db, terms["fund"], day, through, terms["confirmation_days"])
+                    if confirmed is None:
+                        status = "waiting_confirmation"
+                    else:
+                        fee, shares = subscription(terms["amount"], terms["rate"], terms["discount"],
+                                                   nav, terms["fixed_fee"])
+                        status = "filled"
             db.execute("""
-                INSERT INTO executions VALUES (?,?,?,?,?,?,?) ON CONFLICT(plan,day) DO UPDATE SET
+                INSERT INTO executions VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(plan,day) DO UPDATE SET
                     version=excluded.version,status=excluded.status,nav=excluded.nav,
-                    fee=excluded.fee,shares=excluded.shares
+                    fee=excluded.fee,shares=excluded.shares,confirmed=excluded.confirmed
                 WHERE executions.version IS NOT excluded.version OR executions.status IS NOT excluded.status
                    OR executions.nav IS NOT excluded.nav OR executions.fee IS NOT excluded.fee
-                   OR executions.shares IS NOT excluded.shares
+                   OR executions.shares IS NOT excluded.shares OR executions.confirmed IS NOT excluded.confirmed
             """, (plan, day, version, status, nav,
-                  str(fee) if fee is not None else None, str(shares) if shares is not None else None))
+                  str(fee) if fee is not None else None, str(shares) if shares is not None else None, confirmed))
             return status

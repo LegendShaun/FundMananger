@@ -17,7 +17,7 @@ class WorkflowTests(unittest.TestCase):
             app = Application(path)
             try:
                 app.store.save_fund("000001", "Fund", holdings=[("A", "2026-08-31", 10, 12, "1.2")])
-                plan = app.plans.save("000001", platform="B", amount=120)
+                plan = app.plans.save("000001", platform="B", amount=120, confirmation_days=0)
                 timestamp = f"{day}T00:00:00+00:00"
                 with app.store.write() as db:
                     db.execute("UPDATE plans SET created=? WHERE id=?", (timestamp, plan))

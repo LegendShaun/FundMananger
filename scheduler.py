@@ -49,21 +49,21 @@ class Scheduler:
         through = through or today()
         statuses = {}
         plans = self.db.execute("""
-            SELECT p.*,f.archived,(SELECT MAX(version) FROM plan_versions WHERE plan=p.id) latest
+            SELECT p.*,f.archived
             FROM plans p JOIN funds f ON f.code=p.fund
         """).fetchall()
         for plan in plans:
             plan_id = plan["id"]
-            previous = {date.fromisoformat(row["day"]): row["status"] for row in self.db.execute(
-                "SELECT day,status FROM executions WHERE plan=? AND day<=?", (plan_id, through.isoformat()))}
+            previous = {date.fromisoformat(row["day"]): row for row in self.db.execute(
+                "SELECT day,status,version FROM executions WHERE plan=? AND day<=?", (plan_id, through.isoformat()))}
             if plan["archived"]:
                 continue
             for day, version in self.dates(plan_id, local_day(plan["created"]), through):
                 if day not in previous:
                     statuses[(plan_id, day)] = self.simulation.check(
-                        plan_id, day.isoformat(), version, known_closed=self.is_closed(plan["fund"], day))
-            for day, status in previous.items():
-                if status in {"pending", "waiting_nav"}:
+                        plan_id, day.isoformat(), version, known_closed=self.is_closed(plan["fund"], day), through=through)
+            for day, record in previous.items():
+                if record["status"] in {"pending", "waiting_nav", "waiting_confirmation"}:
                     statuses[(plan_id, day)] = self.simulation.check(
-                        plan_id, day.isoformat(), plan["latest"], known_closed=self.is_closed(plan["fund"], day))
+                        plan_id, day.isoformat(), record["version"], known_closed=self.is_closed(plan["fund"], day), through=through)
         return statuses

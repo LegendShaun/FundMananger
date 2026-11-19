@@ -19,7 +19,7 @@ class SimulationTests(unittest.TestCase):
         self.addCleanup(store.db.close)
         store.save_fund("000001", "Fund")
         plans = Plans(store)
-        plan = plans.save("000001", platform="A", amount="100")
+        plan = plans.save("000001", platform="A", amount="100", confirmation_days=0)
         simulation = Simulation(store)
         day = "2026-11-18"
         self.assertEqual(simulation.check(plan, day, 1), "pending")

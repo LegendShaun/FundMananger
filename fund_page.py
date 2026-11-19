@@ -14,7 +14,8 @@ from scheduler import today
 from ui_common import Work, attempt, button, confirmed, display_time, fields, fmt, iso, populate, selected, table
 
 STATE = {"running": "运行中", "paused": "已暂停", "ended": "已终止"}
-STATUS = {"waiting_nav": "等待当日净值", "failed": "未成交（休市或暂停申购）", "filled": "模拟成交"}
+STATUS = {"waiting_nav": "等待申购日净值", "waiting_confirmation": "等待份额确认",
+          "failed": "未成交（休市或暂停申购）", "filled": "模拟已确认"}
 KINDS = {"initial": "初始持仓", "buy": "买入", "sell": "卖出", "cash": "现金分红", "reinvest": "红利再投资"}
 FUND_SORT_COLUMNS = {1: "name", 5: "value", 6: "unrealized", 7: "unrealized_pct"}
 
@@ -263,7 +264,7 @@ class FundDetail(QWidget):
         self.tabs.addTab(self.overview, "整体持仓与图表")
         self.positions = table(["平台", "来源", "申请日期", "确认日期", "剩余份额", "剩余成本"])
         self.tab("平台持仓批次", self.positions, button("添加平台初始持仓", self.initial))
-        self.plans = table(["编号", "版本", "状态", "平台", "金额", "频率", "原费率", "折扣", "固定费", "生效时间"])
+        self.plans = table(["编号", "版本", "状态", "平台", "金额", "频率", "原费率", "折扣", "固定费", "生效时间", "确认周期"])
         self.preview = QLabel()
         self.preview.setWordWrap(True)
         self.execution_summary = QLabel()
@@ -274,7 +275,8 @@ class FundDetail(QWidget):
                         button("查看模拟定投记录", lambda: self.tabs.setCurrentWidget(self.execution_tab)))
         plan.layout().addWidget(self.execution_summary)
         plan.layout().addWidget(self.preview)
-        self.executions = table(["计划", "版本", "计划日期", "成交日期", "平台", "状态", "金额", "净值", "费", "份额"])
+        self.executions = table(["计划", "版本", "计划日期", "申购日期", "确认日期", "平台",
+                                 "状态", "金额", "申购日净值", "费", "确认份额"])
         self.execution_tab = self.tab("模拟定投记录", self.executions, button("修正所选模拟成交", self.correct))
         self.transactions = table(["来源", "平台", "类型", "申请日期", "确认日期", "金额", "净值", "份额", "费用"])
         self.tab("交易与分红", self.transactions, *[button(KINDS[kind], lambda _, k=kind: self.trade(k))
@@ -312,7 +314,7 @@ class FundDetail(QWidget):
         """, (self.code,)).fetchall()
         populate(self.plans, [(row["plan"], row["version"], STATE[row["state"]], row["platform"], row["amount"],
                               next(label for label, key in FREQUENCIES.items() if key == row["frequency"]),
-                              row["rate"] + "%", row["discount"] + " 折", row["fixed_fee"], display_time(row["effective"]))
+                              row["rate"] + "%", row["discount"] + " 折", row["fixed_fee"], display_time(row["effective"]), f'T+{row["confirmation_days"]}')
                              for row in versions], [row["plan"] for row in versions])
         active = next((row for row in versions if row["state"] == "running"), None)
         upcoming = []
@@ -324,6 +326,7 @@ class FundDetail(QWidget):
         self.preview.setText("未来计划日期 " + ("、".join(upcoming) if upcoming else "—"))
         records = self.db.execute("""
             SELECT e.*, o.plan overridden, o.failed, COALESCE(o.day,e.day) actual_day,
+                COALESCE(o.confirmed,o.day,e.confirmed,e.day) actual_confirmation,
                 COALESCE(o.amount,v.amount) amount, COALESCE(o.platform,v.platform) platform,
                 COALESCE(o.nav,e.nav) actual_nav, COALESCE(o.shares,e.shares) actual_shares,
                 COALESCE(o.fee,e.fee) actual_fee, m.nav market_nav, x.day IS NOT NULL AS conflict
@@ -341,7 +344,9 @@ class FundDetail(QWidget):
         self.execution_summary.setVisible(bool(versions))
         self.execution_rows = {f'{row["plan"]}/{row["day"]}': row for row in records}
         populate(self.executions, [(row["plan"], row["version"], display_time(row["day"]),
-                                   display_time(row["actual_day"]) if row["status"] == "filled" and not row["failed"] else None,
+                                   display_time(row["actual_day"]) if row["status"] != "failed" and not row["failed"] else None,
+                                   display_time(row["actual_confirmation"])
+                                   if row["status"] == "filled" and not row["failed"] else None,
                                    row["platform"], execution_status(row), fmt(row["amount"]),
                                    fmt(row["actual_nav"], 4), fmt(row["actual_fee"]), fmt(row["actual_shares"], 4))
                                   for row in records], list(self.execution_rows))
@@ -419,8 +424,9 @@ class FundDetail(QWidget):
             QMessageBox.information(self, "模拟成交修正", "请选择一条已模拟成交的记录")
             return
         entry = fields(self, "修正模拟成交", [("platform", "实际平台", row["platform"]),
-                       ("day", "实际成交日期", row["actual_day"]), ("amount", "实际投入", row["amount"]),
-                       ("nav", "实际单位净值", row["actual_nav"]), ("shares", "确认份额", row["actual_shares"]),
+                       ("day", "实际申购日期", row["actual_day"]),
+                       ("confirmed", "实际确认日期", row["actual_confirmation"]), ("amount", "实际投入", row["amount"]),
+                       ("nav", "申购日单位净值", row["actual_nav"]), ("shares", "确认份额", row["actual_shares"]),
                        ("fee", "实际申购费", row["actual_fee"]), ("failed", "成交结果",
                         {"失败": True, "成交": False} if row["failed"] else {"成交": False, "失败": True})])
         if entry:

@@ -1,4 +1,4 @@
-from PySide6.QtWidgets import QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLineEdit
+from PySide6.QtWidgets import QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLineEdit, QSpinBox
 
 from ui_common import attempt
 
@@ -35,6 +35,12 @@ class PlanForm(QDialog):
         self.month_end = self.add_options(
             "当月没有指定日期", {"月末执行": True, "跳过当月": False}, bool(values.get("month_end", True)),
         )
+        self.confirmation_days = QSpinBox()
+        self.confirmation_days.setRange(0, 30)
+        self.confirmation_days.setPrefix("T+")
+        self.confirmation_days.setValue(int(values.get("confirmation_days", 1)))
+        self.confirmation_days.setToolTip("以申购日为 T 日，确认周期按基金交易日计算")
+        self.form.addRow("份额确认周期（交易日）", self.confirmation_days)
         for key, label, default in (
             ("rate", "原始申购费率（%）", "0"),
             ("discount", "申购折扣（折，10 为原价）", "10"),
@@ -75,6 +81,7 @@ class PlanForm(QDialog):
         frequency = self.frequency.currentData()
         day = {"daily": 1, "weekly": self.weekday.currentData(), "monthly": self.month_day.currentData()}[frequency]
         entry = {key: editor.text().strip() for key, editor in self.inputs.items()}
-        entry.update(frequency=frequency, day=day, month_end=self.month_end.currentData())
+        entry.update(frequency=frequency, day=day, month_end=self.month_end.currentData(),
+                     confirmation_days=self.confirmation_days.value())
         attempt(self, lambda: self.save(entry), super().accept)
 
