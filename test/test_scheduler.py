@@ -87,4 +87,6 @@ class SchedulerTests(unittest.TestCase):
         actual = app.store.db.execute("SELECT day, application_day, confirmed, nav, shares FROM executions ORDER BY plan")
         self.assertEqual([tuple(row) for row in actual], [(planned, applied, planned, "5", "20.00")] * 2)
         self.assertEqual(app.ledger.events(fund="000001")[0]["day"], applied)
+        self.assertEqual(app.history.changes(applied, fund="000001")["daily_profit"], 0)
+        self.assertEqual(app.history.changes(planned, fund="000001")["daily_profit"], Decimal("-20.00"))
         self.assertEqual(app.history.at(planned, fund="000002").shares, Decimal("20.00"))

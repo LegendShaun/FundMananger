@@ -152,12 +152,11 @@ class History:
         for current in snapshots:
             differences = {}
             for key, field in (("nav", "nav"), ("unrealized", "unrealized"),
-                               ("daily_profit", "value"), ("invested", "invested"),
+                               ("invested", "invested"),
                                ("investment_profit", "cumulative")):
                 before, after = getattr(previous, field, None), getattr(current, field)
                 differences[key] = after - before if before is not None and after is not None else None
-            if current.opening_balance_added:
-                differences["daily_profit"] = None
+            differences["daily_profit"] = None if current.opening_balance_added else differences["investment_profit"]
             yield current, differences
             previous = current
 

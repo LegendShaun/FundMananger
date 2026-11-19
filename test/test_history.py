@@ -29,7 +29,7 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual([row.day for row in history.series("2026-01-02", "2026-01-31")
                           if row.holding_observed], ["2026-01-08", "2026-01-15"])
 
-    def test_daily_profit_is_market_value_change_including_new_purchases(self):
+    def test_daily_profit_excludes_purchase_principal_and_reflects_net_redemption_and_dividends(self):
         store = Store(":memory:")
         self.addCleanup(store.db.close)
         Plans(store)
@@ -42,10 +42,11 @@ class HistoryTests(unittest.TestCase):
         market.manual("000001", "2026-01-02", nav=2)
         ledger.record("000001", "A", "buy", "2026-01-02", amount=20, nav=2)
         ledger.record("000001", "A", "cash", "2026-01-03", amount=3)
+        ledger.record("000001", "A", "sell", "2026-01-04", nav=2, shares=5, fee=1)
         timeline = list(history.timeline("2026-01-02", "2026-01-04", fund="000001", platform="A"))
         self.assertEqual([(row.day, changes["daily_profit"], changes["investment_profit"], changes["invested"])
                           for row, changes in timeline if row.holding_observed],
-                         [("2026-01-02", 30, 10, 20), ("2026-01-03", 0, 3, 0)])
+                         [("2026-01-02", 10, 10, 20), ("2026-01-03", 3, 3, 0), ("2026-01-04", -1, -1, 0)])
         [(_, no_data)] = history.timeline("2026-01-02", "2026-01-02", platform="B")
         self.assertEqual(no_data["investment_profit"], 0)
 
