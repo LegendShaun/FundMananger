@@ -111,7 +111,7 @@ class Dashboard(QWidget):
         metric_rows = (
             (("value", "持仓市值"), ("cost", "持仓成本"), ("unrealized", "持仓收益"),
              ("unrealized_pct", "持仓收益率"), ("cumulative", "累计投资收益"), ("cumulative_pct", "累计收益率")),
-            (("shares", "持有份额"), ("daily_profit", "当日收益"), ("average", "平均成本"),
+            (("shares", "持有份额"), ("daily_profit", "日收益"), ("average", "平均成本"),
              ("nav", "单位净值"), ("realized", "已实现卖出收益")),
         )
         for row, metrics in enumerate(metric_rows):
@@ -120,6 +120,7 @@ class Dashboard(QWidget):
                 value = QLabel("—")
                 value.setObjectName("metric")
                 if key == "daily_profit":
+                    self.daily_profit_label = label
                     self.daily_profit_caption = caption
                     value.setToolTip(DAILY_PROFIT_HINT)
                 summary.addWidget(caption, row * 2, column)
@@ -187,11 +188,11 @@ class Dashboard(QWidget):
         row, changes = timeline[-1]
         observed = [(sample, delta) for sample, delta in timeline if sample.holding_observed]
         daily_profit = None
-        caption = "当日收益"
+        caption = self.daily_profit_label
         if observed:
             latest, latest_changes = observed[-1]
             daily_profit = latest_changes["daily_profit"]
-            caption = f"当日收益（{display_time(latest.day)}）"
+            caption = f"{caption}（{display_time(latest.day)}）"
         self.daily_profit_caption.setText(caption)
         for key, metric in self.metrics.items():
             value = daily_profit if key == "daily_profit" else getattr(row, key)
