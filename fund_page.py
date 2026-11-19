@@ -12,7 +12,7 @@ from fund_form import FundForm
 from holding_form import InitialHoldingForm
 from plan_form import FREQUENCIES, PlanForm
 from scheduler import today
-from ui_common import Work, attempt, button, confirmed, display_time, fields, fmt, fmt_shares, iso, populate, selected, table
+from ui_common import ISO_DATE, Work, attempt, button, confirmed, display_time, fields, fmt, fmt_shares, iso, populate, selected, table
 
 STATE = {"running": "运行中", "paused": "已暂停", "ended": "已终止"}
 STATUS = {"waiting_nav": "等待申购日净值", "waiting_confirmation": "等待份额确认",
@@ -251,14 +251,7 @@ class FundPage(QStackedWidget):
         if platform is None:
             attempt(self, lambda: self.app.store.save_fund(code, **entry, edit=True), self.changed)
             return
-        dialog = InitialHoldingForm(
-            self, f'{code} · {entry["name"]}', [platform],
-            lambda rows: self.app.ledger.correct_initial(code, **entry, holding=rows[0]),
-            existing=holdings[platform],
-        )
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.changed()
-        dialog.deleteLater()
+        self.detail.edit_initial_holding(code, holdings[platform], parent=self, **entry)
 
     def open_detail(self):
         code = selected(self.list)
@@ -288,9 +281,9 @@ class FundPage(QStackedWidget):
 
 
 class FundDetail(QWidget):
-    def __init__(self, app, changed, plan_saved, lookup_nav):
+    def __init__(self, app, changed, on_quote_refresh, lookup_nav):
         super().__init__()
-        self.app, self.changed, self.plan_saved = app, changed, plan_saved
+        self.app, self.changed, self.on_quote_refresh = app, changed, on_quote_refresh
         self.lookup_nav = lookup_nav
         self.db, self.code = app.store.db, None
         layout = QVBoxLayout(self)
@@ -302,7 +295,12 @@ class FundDetail(QWidget):
         self.overview = Dashboard(app, detail=True)
         self.tabs.addTab(self.overview, "整体持仓与图表")
         self.positions = table(["平台", "来源", "申请日期", "确认日期", "剩余份额", "剩余成本"])
-        self.tab("平台持仓批次", self.positions, button("添加平台初始持仓", self.initial))
+        self.edit_initial_button = button("编辑初始持仓", self.edit_selected_initial)
+        self.edit_initial_button.setEnabled(False)
+        self.positions.itemSelectionChanged.connect(
+            lambda: self.edit_initial_button.setEnabled(selected(self.positions) is not None))
+        self.positions.cellDoubleClicked.connect(lambda *_: self.edit_selected_initial())
+        self.tab("平台持仓批次", self.positions, button("添加平台初始持仓", self.initial), self.edit_initial_button)
         self.plans = table(["编号", "版本", "状态", "平台", "金额", "频率", "原费率", "折扣", "固定费", "生效时间", "确认周期"])
         self.preview = QLabel()
         self.preview.setWordWrap(True)
@@ -343,9 +341,14 @@ class FundDetail(QWidget):
         self.title.setText(f'{self.code} · {fund["name"]}  {fund["kind"]}')
         self.overview.refresh(self.code)
         accounts, self.sales = self.app.ledger.replay(fund=self.code, through=iso())
-        populate(self.positions, [(platform, lot.source, display_time(lot.day), display_time(lot.confirmed),
-                                   fmt_shares(lot.shares), fmt(lot.cost))
-                                  for (_, platform), account in accounts.items() for lot in account.lots])
+        selected_platform = selected(self.positions)
+        lots = [(platform, lot) for (_, platform), account in accounts.items() for lot in account.lots]
+        keys = [platform if lot.source == "initial" else None for platform, lot in lots]
+        populate(self.positions, [(platform, "初始持仓" if lot.source == "initial" else lot.source,
+                                   display_time(lot.day), display_time(lot.confirmed),
+                                   fmt_shares(lot.shares), fmt(lot.cost)) for platform, lot in lots], keys)
+        if selected_platform is not None and selected_platform in keys:
+            self.positions.selectRow(keys.index(selected_platform))
         versions = self.db.execute("""
             SELECT p.state,v.* FROM plans p JOIN plan_versions v ON v.plan=p.id
             WHERE p.fund=? ORDER BY p.id DESC,v.version DESC
@@ -416,6 +419,30 @@ class FundDetail(QWidget):
             self.changed()
         dialog.deleteLater()
 
+    def edit_selected_initial(self):
+        platform = selected(self.positions)
+        if platform is None:
+            return
+        holding = self.db.execute("""
+            SELECT h.*,f.name,f.kind FROM initial_holdings h JOIN funds f ON f.code=h.fund
+            WHERE h.fund=? AND h.platform=?
+        """, (self.code, platform)).fetchone()
+        if holding is not None:
+            self.edit_initial_holding(self.code, holding, name=holding["name"], kind=holding["kind"])
+
+    def edit_initial_holding(self, code, holding, *, name, kind, parent=None):
+        dialog = InitialHoldingForm(
+            parent if parent is not None else self, f"{code} · {name}", [holding["platform"]],
+            lambda rows: self.app.ledger.correct_initial(code, name, kind, rows[0]),
+            existing=holding,
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            if dialog.day.date().toString(ISO_DATE) < holding["day"]:
+                self.on_quote_refresh(code)
+            else:
+                self.changed()
+        dialog.deleteLater()
+
     def plan(self):
         previous = self.db.execute("""
             SELECT p.state,v.* FROM plans p JOIN plan_versions v ON v.plan=p.id
@@ -428,7 +455,7 @@ class FundDetail(QWidget):
             lambda entry: self.app.plans.save(self.code, plan=plan_id, **entry),
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.plan_saved(self.code)
+            self.on_quote_refresh(self.code)
         dialog.deleteLater()
 
     def state(self, state):

@@ -68,6 +68,25 @@ class HistoryTests(unittest.TestCase):
         self.assertTrue(all(row.holding_observed for row, _ in rows))
         self.assertEqual(history.changes("2026-01-02", fund="000001", platform="A")["daily_profit"], 2)
 
+    def test_correcting_the_opening_date_recalculates_daily_profit(self):
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        Plans(store)
+        Simulation(store)
+        ledger = Ledger(store)
+        market = Market(ledger)
+        history = History(ledger)
+        store.save_fund("000001", "Fund", holdings=[("A", "2026-01-02", 10, 10, 1)])
+        market.manual("000001", "2026-01-01", nav="1.25")
+        market.manual("000001", "2026-01-02", nav="1.32")
+        filters = dict(fund="000001", platform="A")
+        self.assertIsNone(history.changes("2026-01-02", **filters)["daily_profit"])
+        history.rebuild("2026-01-02", **filters)
+        ledger.correct_initial("000001", "Fund", "", ("A", "2026-01-01", 10, 10, ""))
+        self.assertEqual(store.db.execute("SELECT count(*) FROM daily_snapshots").fetchone()[0], 0)
+        self.assertIsNone(history.changes("2026-01-01", **filters)["daily_profit"])
+        self.assertEqual(history.changes("2026-01-02", **filters)["daily_profit"], Decimal("0.70"))
+
     def test_daily_profit_is_unavailable_without_a_previous_valuation(self):
         store = Store(":memory:")
         self.addCleanup(store.db.close)
