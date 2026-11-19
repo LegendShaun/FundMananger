@@ -10,6 +10,7 @@ from scheduler import today
 from ui_common import ISO_DATE, attempt, button, date_editor, display_time, fmt, populate, table
 
 COLORS = ("#54dfc0", "#78a6ff", "#f6bb79", "#be9fff", "#ed95ac")
+DAILY_PROFIT_HINT = "当日持仓市值减去前一天持仓市值"
 
 
 class Trend(QWidget):
@@ -119,7 +120,7 @@ class Dashboard(QWidget):
                 value = QLabel("—")
                 value.setObjectName("metric")
                 if key == "daily_profit":
-                    value.setToolTip("所选截止日期的累计投资收益减去前一天的累计投资收益")
+                    value.setToolTip(DAILY_PROFIT_HINT)
                 summary.addWidget(caption, row * 2, column)
                 summary.addWidget(value, row * 2 + 1, column)
                 self.metrics[key] = value
@@ -138,7 +139,7 @@ class Dashboard(QWidget):
         details_page = QWidget()
         details_layout = QVBoxLayout(details_page)
         self.daily_table = table(["日期", "当日收益（元）", "累计收益（元）", "当日投入（元）", "持仓市值（元）"])
-        self.daily_table.horizontalHeaderItem(1).setToolTip("当日累计投资收益减去前一日累计投资收益")
+        self.daily_table.horizontalHeaderItem(1).setToolTip(DAILY_PROFIT_HINT)
         self.daily_empty = QLabel("所选区间暂无每日收益记录。")
         details_layout.addWidget(self.daily_empty)
         details_layout.addWidget(self.daily_table, 1)
@@ -185,7 +186,7 @@ class Dashboard(QWidget):
         row, changes = timeline[-1]
         for key, metric in self.metrics.items():
             if key == "daily_profit":
-                value = changes["investment_profit"] if row.holding_observed else None
+                value = changes["daily_profit"] if row.holding_observed else None
             else:
                 value = getattr(row, key)
             if key in {"shares", "average"} and filters["fund"] is None:
@@ -212,7 +213,7 @@ class Dashboard(QWidget):
                    if (sample.nav_day == sample.day if mode == "price" else sample.holding_observed)]
         self.chart.display(samples, lines[mode])
         daily_rows = [
-            (display_time(sample.day), fmt(delta["investment_profit"]), fmt(sample.cumulative),
+            (display_time(sample.day), fmt(delta["daily_profit"]), fmt(sample.cumulative),
              fmt(delta["invested"]), fmt(sample.value))
             for sample, delta in reversed(timeline) if sample.holding_observed
         ]
