@@ -59,11 +59,11 @@ python -m venv .venv
 
 ## 测试与打包
 
-`test_*.py` 是开发用自动化测试，检查定投、持仓、收益和备份等功能。分发可执行文件时无需附带这些文件，继续开发时保留它们便于发现回归。
+`test/test_*.py` 是开发用自动化测试，检查定投、持仓、收益和备份等功能。分发可执行文件时无需附带这些文件，继续开发时保留它们便于发现回归。
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
-.\.venv\Scripts\python.exe -m unittest
+.\.venv\Scripts\python.exe -m unittest discover -s test
 $env:QT_QPA_PLATFORM = 'offscreen'
 .\.venv\Scripts\python.exe main.py --smoke-test
 Remove-Item Env:QT_QPA_PLATFORM

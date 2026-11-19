@@ -7,7 +7,7 @@ try {
     if (-not (Test-Path -LiteralPath $python)) {
         throw 'Create .venv and install requirements.txt and requirements-build.txt first.'
     }
-    & $python -m unittest
+    & $python -m unittest discover -s test
     if ($LASTEXITCODE -ne 0) { throw 'Unit tests failed.' }
     & $python -m PyInstaller --noconfirm FundManager.spec
     if ($LASTEXITCODE -ne 0) { throw 'Packaging failed.' }
