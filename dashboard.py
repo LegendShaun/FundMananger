@@ -107,18 +107,22 @@ class Dashboard(QWidget):
             self.line_mode.addItem("净值与平均成本", "price")
         self.line_mode.currentIndexChanged.connect(lambda: attempt(self, self.render))
         summary = QGridLayout()
-        self.labels = [
-            ("value", "持仓市值"), ("cost", "持仓成本"), ("unrealized", "持仓收益"), ("cumulative", "累计投资收益"),
-            ("cumulative_pct", "累计收益率"), ("shares", "持有份额"), ("average", "平均成本"),
-            ("nav", "单位净值"), ("unrealized_pct", "持仓收益率"), ("realized", "已实现卖出收益"),
-        ]
-        for index, (key, label) in enumerate(self.labels):
-            caption = QLabel(label)
-            value = QLabel("—")
-            value.setObjectName("metric")
-            summary.addWidget(caption, index // 5 * 2, index % 5)
-            summary.addWidget(value, index // 5 * 2 + 1, index % 5)
-            self.metrics[key] = value
+        metric_rows = (
+            (("value", "持仓市值"), ("cost", "持仓成本"), ("unrealized", "持仓收益"),
+             ("unrealized_pct", "持仓收益率"), ("cumulative", "累计投资收益"), ("cumulative_pct", "累计收益率")),
+            (("shares", "持有份额"), ("daily_profit", "当日收益"), ("average", "平均成本"),
+             ("nav", "单位净值"), ("realized", "已实现卖出收益")),
+        )
+        for row, metrics in enumerate(metric_rows):
+            for column, (key, label) in enumerate(metrics):
+                caption = QLabel(label)
+                value = QLabel("—")
+                value.setObjectName("metric")
+                if key == "daily_profit":
+                    value.setToolTip("所选截止日期的累计投资收益减去前一天的累计投资收益")
+                summary.addWidget(caption, row * 2, column)
+                summary.addWidget(value, row * 2 + 1, column)
+                self.metrics[key] = value
         layout.addLayout(summary)
         self.change = QLabel()
         self.change.setWordWrap(True)
@@ -180,10 +184,13 @@ class Dashboard(QWidget):
         timeline = list(self.app.history.timeline(start, end, **filters))
         row, changes = timeline[-1]
         for key, metric in self.metrics.items():
-            value = getattr(row, key)
+            if key == "daily_profit":
+                value = changes["investment_profit"] if row.holding_observed else None
+            else:
+                value = getattr(row, key)
             if key in {"shares", "average"} and filters["fund"] is None:
                 value = None
-            metric.setText(fmt(value, 4 if key in {"nav", "average", "shares"} else 2)
+            metric.setText(fmt(value, 4 if key in {"nav", "average"} else 2)
                            + ("%" if value is not None and key.endswith("_pct") else ""))
         nav_hint = ""
         if row.value is None:
@@ -191,7 +198,7 @@ class Dashboard(QWidget):
         elif filters["fund"] is not None and row.nav is None:
             nav_hint = " · 暂无净值，可在数据管理刷新"
         self.change.setText(f"{display_time(end)}  净值变化 {fmt(changes['nav'], 4)} · 持仓收益变化 {fmt(changes['unrealized'])} · "
-                            f"新增投入 {fmt(changes['invested'])} · 累计收益变化 {fmt(changes['investment_profit'])}"
+                            f"新增投入 {fmt(changes['invested'])}"
                             + (f" · 最近净值 {display_time(row.nav_day)}" if row.nav_day else "")
                             + ("（该日尚无新净值）" if row.nav_day and row.nav_day < end else "")
                             + nav_hint)
