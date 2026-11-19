@@ -1,10 +1,14 @@
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, DecimalException
+from io import BytesIO
 import json
 import re
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
+
+from pypdf import PdfReader
+from pypdf.errors import PyPdfError
 
 from fund_store import decimal
 from ledger import day_string
@@ -47,11 +51,12 @@ class Feed:
     purchase_rules: list = field(default_factory=list)
 
 
-def download_bytes(url, timeout=8):
+def download_bytes(url, timeout=8, *, data=None, headers=None):
     if urlsplit(url).scheme not in {"http", "https"}:
         raise ValueError("数据源必须为 HTTP 或 HTTPS")
-    request = Request(url, headers={"User-Agent": "Mozilla/5.0",
-                                    "Referer": "https://fundf10.eastmoney.com/"})
+    request = Request(url, data=data, headers={
+        "User-Agent": "Mozilla/5.0", "Referer": "https://fundf10.eastmoney.com/", **(headers or {}),
+    })
     with urlopen(request, timeout=timeout) as response:
         data = response.read(MAX_RESPONSE + 1)
     if len(data) > MAX_RESPONSE:
@@ -61,6 +66,17 @@ def download_bytes(url, timeout=8):
 
 def download(url, timeout=8):
     return download_bytes(url, timeout).decode("utf-8-sig")
+
+
+def public_pdf_text(url):
+    try:
+        with BytesIO(download_bytes(url)) as file:
+            document = PdfReader(file)
+            if len(document.pages) > 8:
+                raise ValueError("基金公告页数超出预期")
+            return "".join(page.extract_text() for page in document.pages)
+    except PyPdfError as error:
+        raise ValueError("无法读取基金公告 PDF") from error
 
 
 class Eastmoney:

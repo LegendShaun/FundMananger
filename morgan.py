@@ -1,19 +1,16 @@
 from datetime import date
-from io import BytesIO
 import re
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
-from pypdf import PdfReader
-from pypdf.errors import PyPdfError
-
-from market import Feed, PurchaseRule, Quote, download, download_bytes
+from market import Feed, PurchaseRule, Quote, download, public_pdf_text
 
 
 class MorganDirect:
     name = "摩根资产管理官网"
     platform = "摩根资产管理"
     code = "017641"
+    codes = {code}
     nav_url = "https://www.cifm.com/images/month/net_value_his30.xml"
     notice_url = "https://www.cifm.com/fund/017641/announce/data_2723.xml"
 
@@ -75,15 +72,7 @@ class MorganDirect:
                 or not location.path.startswith(f"/fund/{self.code}/announce/")
                 or not location.path.endswith(".pdf")):
             raise ValueError("摩根申购公告地址与基金档案不符")
-        try:
-            with BytesIO(download_bytes(url)) as file:
-                document = PdfReader(file)
-                if len(document.pages) > 8:
-                    raise ValueError("摩根申购公告页数超出预期")
-                text = "".join(page.extract_text() for page in document.pages)
-        except PyPdfError as error:
-            raise ValueError("无法读取摩根申购公告") from error
-        return self.parse_limit(text)
+        return self.parse_limit(public_pdf_text(url))
 
     @classmethod
     def parse_limit(cls, text):
