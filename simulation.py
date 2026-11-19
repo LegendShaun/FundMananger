@@ -64,6 +64,14 @@ class Simulation:
                 subscription_open INTEGER CHECK(subscription_open IN (0,1)),
                 nav TEXT, PRIMARY KEY(fund,day)
             );
+            CREATE TABLE IF NOT EXISTS subscription_rules (
+                fund TEXT NOT NULL REFERENCES funds(code) ON DELETE CASCADE,
+                day TEXT NOT NULL, platform TEXT NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('open','closed','limited')),
+                daily_limit TEXT CHECK(daily_limit IS NULL OR state='limited'),
+                source TEXT NOT NULL, observed_only INTEGER NOT NULL CHECK(observed_only IN (0,1)),
+                PRIMARY KEY(fund,day,platform)
+            );
         """)
         self.upgrade_executions()
 
@@ -107,8 +115,11 @@ class Simulation:
         observed = db.execute("""
             SELECT day FROM market_days WHERE fund=? AND day>? AND day<=?
                 AND (nav IS NOT NULL OR subscription_open=1)
+            UNION
+            SELECT day FROM subscription_rules WHERE fund=? AND day>? AND day<=?
+                AND observed_only=0 AND state IN ('open','limited')
             ORDER BY day LIMIT 1 OFFSET ?
-        """, (fund, day, through, delay - 1)).fetchone()
+        """, (fund, day, through, fund, day, through, delay - 1)).fetchone()
         return observed["day"] if observed else None
 
     def record_market_day(self, fund, day, *, subscription_open=None, nav=None):
@@ -125,6 +136,36 @@ class Simulation:
                     subscription_open=COALESCE(excluded.subscription_open,market_days.subscription_open),
                     nav=COALESCE(excluded.nav,market_days.nav)
             """, (fund, day, subscription_open, str(nav) if nav is not None else None))
+
+    @staticmethod
+    def subscription_open(db, terms, day):
+        fund, platform = terms["fund"], terms["platform"]
+        explicit = terms["subscription_open"]
+        if explicit is not None and db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='quote_sources'"
+        ).fetchone() and db.execute("""
+            SELECT 1 FROM quote_sources WHERE fund=? AND day=? AND status_source='手动'
+        """, (fund, day)).fetchone():
+            return explicit
+
+        rules = {row["platform"]: row for row in db.execute("""
+            SELECT * FROM subscription_rules WHERE fund=? AND day=? AND platform IN ('',?)
+        """, (fund, day, platform))}
+        history, channel = rules.get(""), rules.get(platform)
+        if channel is not None and channel["observed_only"]:
+            # A live sales page does not date its status. Require corroborating dated status
+            # before applying its captured amount to a simulation.
+            dated_state = history["state"] if history else {0: "closed", 1: "open"}.get(explicit)
+            if channel["state"] != dated_state:
+                return False if dated_state == "closed" else None
+        rule = channel if channel is not None else history
+        if rule is None:
+            return explicit
+        if rule["state"] != "limited":
+            return rule["state"] == "open"
+        if rule["daily_limit"] is None or decimal(terms["amount"]) > decimal(rule["daily_limit"]):
+            return None
+        return True
 
     def check(self, plan, day, version, *, known_closed=False, through=None, scheduled=False):
         day = date.fromisoformat(day).isoformat()
@@ -157,10 +198,10 @@ class Simulation:
             """, (plan, application_day)).fetchone()
             status = "pending"
             fee = shares = nav = confirmed = None
-            if not conflict and (terms["subscription_open"] == 0
-                                 or (terms["subscription_open"] is None and known_closed)):
+            opened = self.subscription_open(db, terms, application_day) if not conflict else None
+            if not conflict and (opened == 0 or (opened is None and known_closed)):
                 status = "failed"
-            elif not conflict and terms["subscription_open"] == 1:
+            elif opened:
                 status = "waiting_nav"
                 if terms["nav"] is not None:
                     nav = terms["nav"]

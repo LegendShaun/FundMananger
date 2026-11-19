@@ -334,7 +334,7 @@ class FundDetail(QWidget):
         self.dividends = table(["流水", "平台", "方式", "权益登记日", "除息日", "确认日",
                                 "分红金额", "到账／再投资", "净值", "新增份额"])
         self.tab("分红明细", self.dividends)
-        self.quotes = table(["日期", "单位净值", "申购状态", "净值来源", "状态来源", "公布时间", "最后更新", "状态"])
+        self.quotes = table(["日期", "单位净值", "申购状态", "公开平台状态及限额", "净值来源", "状态来源", "公布时间", "最后更新", "状态"])
         self.tab("历史净值", self.quotes, button("手动录入／修正", self.quote),
                  button("交易日规则", self.calendar))
 
@@ -405,15 +405,30 @@ class FundDetail(QWidget):
                                  display_time(row["ex_day"]), display_time(row["confirmed"]),
                                  fmt(row["declared"] or row["amount"]),
                                  fmt(row["amount"]), fmt(row["nav"], 4), fmt_shares(row["shares"])) for row in dividends])
+        purchase_rules = {}
+        for rule in self.db.execute("""
+            SELECT * FROM subscription_rules WHERE fund=? AND (platform!='' OR state='limited')
+            ORDER BY platform
+        """, (self.code,)):
+            state = {"open": "开放", "closed": "暂停", "limited": "限大额"}[rule["state"]]
+            scope = rule["platform"] or "历史行情"
+            if rule["daily_limit"] is not None:
+                state += f' · 单日限额 {fmt(rule["daily_limit"])}'
+            elif rule["state"] == "limited":
+                state += " · 金额待核实"
+            if rule["observed_only"]:
+                scope += "（查询）"
+            purchase_rules.setdefault(rule["day"], []).append(f"{scope} {state}")
         quotes = self.db.execute("""
             SELECT days.day, m.nav,m.subscription_open,s.nav_source,s.status_source,s.published,s.updated,c.detail
-            FROM (SELECT day FROM market_days WHERE fund=? UNION SELECT day FROM quote_conflicts WHERE fund=?) days
+            FROM (SELECT day FROM market_days WHERE fund=? UNION SELECT day FROM quote_conflicts WHERE fund=?
+                  UNION SELECT day FROM subscription_rules WHERE fund=?) days
             LEFT JOIN market_days m ON m.fund=? AND m.day=days.day
             LEFT JOIN quote_sources s ON s.fund=? AND s.day=days.day
             LEFT JOIN quote_conflicts c ON c.fund=? AND c.day=days.day ORDER BY days.day DESC
-        """, (self.code,) * 5).fetchall()
+        """, (self.code,) * 6).fetchall()
         populate(self.quotes, [(display_time(row["day"]), row["nav"], {None: "未知", 0: "关闭", 1: "可申购"}[row["subscription_open"]],
-                               row["nav_source"], row["status_source"], display_time(row["published"]),
+                               "；".join(purchase_rules.get(row["day"], ())) or None, row["nav_source"], row["status_source"], display_time(row["published"]),
                                display_time(row["updated"]),
                                "来源冲突" if row["detail"] else "") for row in quotes],
                  [row["day"] for row in quotes])

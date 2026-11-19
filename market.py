@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, DecimalException
 import json
@@ -12,6 +12,11 @@ from scheduler import CHINA, today
 from simulation import subscription
 
 MAX_RESPONSE = 8_000_000
+PURCHASE_STATES = {
+    "开放申购": "open", "限制大额申购": "limited", "限大额": "limited",
+    "暂停申购": "closed", "封闭期": "closed", "不开放申购": "closed", "暂停开放": "closed",
+}
+PUBLIC_PURCHASE_SOURCE = "天天基金申购状态列表"
 
 
 @dataclass(frozen=True)
@@ -23,12 +28,23 @@ class Quote:
     published: str | None = None
 
 
+@dataclass(frozen=True)
+class PurchaseRule:
+    code: str
+    day: str
+    platform: str
+    state: str
+    daily_limit: str | None = None
+    observed_only: bool = False
+
+
 @dataclass
 class Feed:
     name: str
     quotes: list
     name_of_fund: str = ""
     kind: str = ""
+    purchase_rules: list = field(default_factory=list)
 
 
 def download(url, timeout=8):
@@ -58,7 +74,7 @@ class Eastmoney:
 
     def fetch(self, code, start, end):
         page = 1
-        quotes = []
+        quotes, rules = [], []
         while True:
             params = urlencode(dict(fundCode=code, startDate=start, endDate=end, pageSize=100, pageIndex=page))
             payload = json.loads(download(f"{self.source}?{params}"))
@@ -66,18 +82,58 @@ class Eastmoney:
             if payload.get("ErrCode") != 0 or not isinstance(data, dict):
                 raise ValueError("历史净值接口暂不可用")
             for row in data["LSJZList"]:
-                status = {"开放申购": True, "暂停申购": False, "封闭期": False,
-                          "不开放申购": False, "暂停开放": False}.get(row.get("SGZT"))
+                state = PURCHASE_STATES.get(row.get("SGZT"))
+                status = {"open": True, "closed": False}.get(state)
+                if state is not None:
+                    rules.append(PurchaseRule(code, row["FSRQ"], "", state))
                 nav = row.get("DWJZ")
                 if data.get("SYType") == "1" or row.get("NAVTYPE") in ("2", 2):
                     nav = None
                 if nav not in (None, "", "--") or status is not None:
                     quotes.append(Quote(code, row["FSRQ"], nav if nav not in ("", "--") else None, status))
             if page * 100 >= int(payload["TotalCount"]):
-                return Feed(self.name, quotes)
+                return Feed(self.name, quotes, purchase_rules=rules)
             if page >= 250:
                 raise ValueError("净值数据分页超限")
             page += 1
+
+
+class EastmoneyPurchaseList:
+    url = "https://fund.eastmoney.com/Data/Fund_JJJZ_Data.aspx"
+    # The list uses this threshold for its "无限额" display.
+    unlimited = Decimal("800000000")
+
+    def fetch(self, codes, day):
+        page = 1
+        remaining = set(codes)
+        rules = []
+        while remaining:
+            params = urlencode(dict(t=8, page=f"{page},20000", js="reData", sort="fcode,asc"))
+            response = download(f"{self.url}?{params}")
+            match = re.fullmatch(
+                r'\s*var\s+reData\s*=\s*\{datas:(\[.*\]),record:"\d+",'
+                r'pages:"(\d+)",curpage:"(\d+)",showday:\[[^\]]*\]\}\s*;?\s*', response, re.DOTALL)
+            if not match or int(match[3]) != page:
+                raise ValueError("公开申购状态列表结构无效")
+            for row in json.loads(match[1]):
+                if row[0] not in remaining:
+                    continue
+                remaining.remove(row[0])
+                state = PURCHASE_STATES.get(row[5])
+                if state is None:
+                    continue
+                limit = None
+                if state != "closed" and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", str(row[9])):
+                    amount = decimal(row[9])
+                    if 0 < amount < self.unlimited:
+                        state, limit = "limited", str(amount)
+                rules.append(PurchaseRule(row[0], day, "天天基金", state, limit, observed_only=True))
+            if page >= int(match[2]):
+                return rules
+            if page >= 10:
+                raise ValueError("公开申购状态列表分页超限")
+            page += 1
+        return rules
 
 
 class EastmoneyArchive(Eastmoney):
@@ -126,7 +182,13 @@ class JsonSource:
                     raise ValueError("非交易日不能同时开放申购")
                 opened = False
             quotes.append(Quote(code, row["day"], row.get("nav"), opened, row.get("published")))
-        return Feed(self.name, quotes, data.get("name", ""), data.get("kind", ""))
+        rules = [
+            PurchaseRule(code, row["day"], row["platform"].strip(), row["state"], row.get("daily_limit"))
+            for row in data.get("purchase_rules", [])
+        ]
+        if any(not rule.platform for rule in rules):
+            raise ValueError("备用 JSON 的申购规则必须指定购买平台")
+        return Feed(self.name, quotes, data.get("name", ""), data.get("kind", ""), rules)
 
 
 class Market:
@@ -163,6 +225,30 @@ class Market:
             records[day] = Quote(code, day, str(nav) if nav is not None else None, item.open, item.published)
         return records
 
+    @staticmethod
+    def validated_rules(feed, code, start, end):
+        rules = {}
+        for rule in feed.purchase_rules:
+            day = day_string(rule.day)
+            key = (code, day, rule.platform)
+            limit = decimal(rule.daily_limit) if rule.daily_limit is not None else None
+            if (rule.code != code or not start <= day <= end or key in rules
+                    or rule.state not in {"open", "closed", "limited"}
+                    or (limit is not None and (limit <= 0 or rule.state != "limited"))):
+                raise ValueError("申购状态或限额无效")
+            rules[key] = (rule.state, str(limit.normalize()) if limit is not None else None)
+        return rules
+
+    @staticmethod
+    def save_purchase_rule(db, code, day, platform, state, limit, source, *, observed_only=False):
+        db.execute("""
+            INSERT INTO subscription_rules VALUES (?,?,?,?,?,?,?)
+            ON CONFLICT(fund,day,platform) DO UPDATE SET
+                state=excluded.state,daily_limit=excluded.daily_limit,source=excluded.source,
+                observed_only=excluded.observed_only
+            WHERE subscription_rules.observed_only=1 OR excluded.observed_only=0
+        """, (code, day, platform, state, limit, source, int(observed_only)))
+
     @classmethod
     def lookup_nav(cls, code, day, sources):
         values = set()
@@ -179,11 +265,15 @@ class Market:
         return str(next(iter(values))) if values else None
 
     def refresh(self, code, start, end, sources):
-        errors, feeds = [], []
+        errors, feeds, purchase_rules = [], [], {}
         for source in sources:
             try:
                 feed = source.fetch(code, start, end)
-                feeds.append((feed.name, self.validated(feed, code, start, end)))
+                records = self.validated(feed, code, start, end)
+                rules = self.validated_rules(feed, code, start, end)
+                feeds.append((feed.name, records))
+                for key, terms in rules.items():
+                    purchase_rules.setdefault(key, {})[terms] = feed.name
             except (OSError, ValueError, TypeError, AttributeError, KeyError, DecimalException) as error:
                 errors.append(f"{source.name}: {error}")
         with self.store.write() as db:
@@ -210,6 +300,13 @@ class Market:
                 self.save(db, code, day, nav.nav if nav else None, status.open if status else None,
                           nav_source, status_source, nav.published if nav else None)
                 db.execute("DELETE FROM quote_conflicts WHERE fund=? AND day=?", (code, day))
+            for key, observed in purchase_rules.items():
+                if len(observed) > 1:
+                    db.execute("DELETE FROM subscription_rules WHERE fund=? AND day=? AND platform=?", key)
+                    errors.append(f"{code} / {key[1]} 申购规则来源不一致")
+                    continue
+                (state, limit), source = next(iter(observed.items()))
+                self.save_purchase_rule(db, *key, state, limit, source)
         return errors
 
     @staticmethod
@@ -280,10 +377,24 @@ class Market:
     def update_all(self, sources, end=None, *, codes=None):
         end = end or today()
         cutoff = (end - timedelta(days=30)).isoformat()
+        sources = tuple(sources)
         errors = []
-        for (code,) in self.store.db.execute("SELECT code FROM funds ORDER BY position").fetchall():
-            if codes is not None and code not in codes:
-                continue
+        selected_codes = [row[0] for row in self.store.db.execute("SELECT code FROM funds ORDER BY position")
+                          if codes is None or row[0] in codes]
+        if end == today() and selected_codes and any(type(source) is Eastmoney for source in sources):
+            try:
+                rules = EastmoneyPurchaseList().fetch(selected_codes, end.isoformat())
+                with self.store.write() as db:
+                    db.executemany("""
+                        DELETE FROM subscription_rules
+                        WHERE fund=? AND day=? AND platform='天天基金' AND observed_only=1
+                    """, ((code, end.isoformat()) for code in selected_codes))
+                    for rule in rules:
+                        self.save_purchase_rule(db, rule.code, rule.day, rule.platform, rule.state,
+                                                rule.daily_limit, PUBLIC_PURCHASE_SOURCE, observed_only=True)
+            except (OSError, ValueError, TypeError, KeyError, IndexError, DecimalException) as error:
+                errors.append(f"{PUBLIC_PURCHASE_SOURCE}: {error}")
+        for code in selected_codes:
             starts = self.store.db.execute("""
                 SELECT MIN(day) FROM (
                     SELECT day FROM initial_holdings WHERE fund=?

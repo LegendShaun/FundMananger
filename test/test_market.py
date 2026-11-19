@@ -1,10 +1,11 @@
 from decimal import Decimal
 import unittest
+from unittest.mock import patch
 
 from dca import Plans
 from fund_store import Store
 from ledger import Ledger
-from market import Feed, Market, Quote
+from market import Eastmoney, Feed, JsonSource, Market, Quote
 from simulation import Simulation
 
 
@@ -42,3 +43,41 @@ class MarketTests(unittest.TestCase):
         self.assertEqual(ledger.replay()[0][("000001", "A")].shares, Decimal(40))
         self.assertFalse(market.refresh("000001", day, day, [Source("A", "1")]))
         self.assertEqual(market.metadata(store.db, "000001", day)["nav"], "2.5")
+
+    def test_automatic_purchase_limits_match_platform_and_dated_status(self):
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        day = "2026-11-20"
+        for code in ("000001", "000002", "000003"):
+            store.save_fund(code, code)
+        plans, sim = Plans(store), Simulation(store)
+        market = Market(Ledger(store))
+        accepted = plans.save("000001", platform="天天基金", amount=10, confirmation_days=0)
+        too_large = plans.save("000002", platform="天天基金", amount=11, confirmation_days=0)
+        direct = plans.save("000003", platform="直销", amount=5, confirmation_days=0)
+
+        def response(url):
+            if "Fund_JJJZ_Data" in url:
+                return """var reData={datas:[
+                    ["000001","Fund","Type","2","11-20","限大额","","","10","10"],
+                    ["000002","Fund","Type","2","11-20","限大额","","","10","10"],
+                    ["000003","Fund","Type","2","11-20","限大额","","","10","10"]
+                ],record:"3",pages:"1",curpage:"1",showday:["2026-11-20"]}"""
+            return """{"ErrCode":0,"TotalCount":1,"Data":{"LSJZList":[
+                {"FSRQ":"2026-11-20","DWJZ":"2","SGZT":"限制大额申购"}
+            ]}}"""
+
+        from datetime import date
+        with patch("market.today", return_value=date.fromisoformat(day)), patch("market.download", side_effect=response):
+            self.assertEqual(market.update_all([Eastmoney()]), [])
+        self.assertEqual(sim.check(accepted, day, 1), "filled")
+        self.assertEqual(sim.check(too_large, day, 1), "pending")
+        self.assertEqual(sim.check(direct, day, 1), "pending")
+        self.assertIsNone(store.db.execute(
+            "SELECT daily_limit FROM subscription_rules WHERE fund='000003' AND platform=''").fetchone()[0])
+
+        with patch("market.download", return_value="""{"code":"000003","quotes":[],"purchase_rules":[
+            {"day":"2026-11-20","platform":"直销","state":"limited","daily_limit":"5"}
+        ]}"""):
+            self.assertEqual(market.refresh("000003", day, day, [JsonSource("https://example.test")]), [])
+        self.assertEqual(sim.check(direct, day, 1), "filled")

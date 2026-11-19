@@ -19,10 +19,17 @@ class BackupTests(unittest.TestCase):
     def test_sqlite_round_trip(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "copy.sqlite3"
+            with self.app.store.write() as db:
+                self.app.market.save_purchase_rule(
+                    db, "000001", "2026-01-02", "A", "limited", "10.00", "Test")
             self.backups.backup_sqlite(path)
+            with self.app.store.write() as db:
+                db.execute("DELETE FROM subscription_rules")
             self.app.store.archive("000001")
             self.backups.restore_sqlite(path)
             self.assertEqual(self.app.store.funds()[0]["code"], "000001")
+            self.assertEqual(self.app.store.db.execute(
+                "SELECT daily_limit FROM subscription_rules").fetchone()[0], "10.00")
 
     def test_version_three_backup_keeps_original_fractions_and_uses_rounded_shares(self):
         with TemporaryDirectory() as directory:
@@ -31,6 +38,7 @@ class BackupTests(unittest.TestCase):
             with closing(sqlite3.connect(path)) as source, source:
                 source.execute("ALTER TABLE transactions DROP COLUMN shares_rounded")
                 source.execute("ALTER TABLE executions DROP COLUMN application_day")
+                source.execute("DROP TABLE subscription_rules")
                 source.execute("PRAGMA user_version = 3")
                 source.execute("""
                     INSERT INTO transactions(fund,platform,kind,day,confirmed,amount,nav,shares,fee)

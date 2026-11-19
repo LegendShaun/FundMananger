@@ -29,7 +29,7 @@ python -m venv .venv
 
 ## 数据源
 
-默认使用天天基金历史净值和净值走势两个入口。走势接口提供单位净值补充，申购状态以带日期的状态数据为准。由于两个入口同属天天基金，可在系统设置中改用独立 JSON 备用数据源。基金档案查询失败时可手动填写。
+默认查询天天基金的历史净值、净值走势和公开申购状态列表。基金详情的“历史净值”页显示公开的平台状态和单日限额。公开列表的状态按查询日保存。模拟定投仅在购买平台相同且同日历史状态一致时使用这一查询结果；其他平台可由备用 JSON 提供带日期的状态和限额。基金档案查询失败时可手动填写。
 
 备用服务以 GET 接收 `code`、`start`、`end`，日期使用 `YYYY-MM-DD`，返回示例：
 
@@ -41,18 +41,21 @@ python -m venv .venv
   "quotes": [
     {"day": "2026-11-14", "trading": false},
     {"day": "2026-11-17", "nav": "0.9510", "trading": true, "open": true}
+  ],
+  "purchase_rules": [
+    {"day": "2026-11-17", "platform": "天天基金", "state": "limited", "daily_limit": "10.00"}
   ]
 }
 ```
 
-可选的 `published` 字段使用带时区的 ISO 8601 时间。`trading=false` 可明确标记周末、节假日或特殊休市；`open=false` 可标记暂停申购。数据源只提供净值、没有该日记录或状态不明确时，任务保持待检查。在基金详情的“历史净值”页可手动补录或修正净值与申购状态。程序处理的是模拟成交和手工录入的实际流水。明确遵循上交所日历的基金可在“历史净值 → 交易日规则”开启周末与 2026 年节假日休市判断。开放日仍需要基金的实际申购状态。其他年份的节假日由带日期的数据源或手工记录提供。休市日期依据[上交所公告](https://www.sse.com.cn/disclosure/announcement/general/c/c_20251222_10802507.shtml)。
+`purchase_rules` 可省略。每条记录的 `platform` 须与计划的购买平台一致。状态为 `open`、`closed` 或 `limited`，分别表示开放、暂停和限大额。限大额且金额未知时可省略 `daily_limit`，对应的模拟定投保持待核实。程序将计划金额与该平台的公开限额比较。可选的 `published` 字段使用带时区的 ISO 8601 时间。`trading=false` 可明确标记周末、节假日或特殊休市；`open=false` 可标记暂停申购。数据源只提供净值、没有该日记录或状态不明确时，任务保持待检查。在基金详情的“历史净值”页可手动补录或修正净值与申购状态。程序处理的是模拟成交和手工录入的实际流水。明确遵循上交所日历的基金可在“历史净值 → 交易日规则”开启周末与 2026 年节假日休市判断。开放日仍需要基金的实际申购状态。其他年份的节假日由带日期的数据源或手工记录提供。休市日期依据[上交所公告](https://www.sse.com.cn/disclosure/announcement/general/c/c_20251222_10802507.shtml)。
 
 ## 数据库
 
 - `funds`、`platforms`、`initial_holdings` 保存基金档案、平台及初始批次。
 - `plans`、`plan_versions`、`plan_events`、`executions` 保存定投计划、版本、状态事件和模拟执行结果。
 - `transactions`、`fee_schedules`、`execution_overrides` 保存实际流水、历史费率和模拟成交修正。批次可按流水回放。
-- `market_days`、`quote_sources`、`quote_conflicts`、`corrections`、`daily_snapshots` 保存行情、来源、冲突、审计及可重建快照。
+- `market_days`、`quote_sources`、`quote_conflicts`、`subscription_rules`、`corrections`、`daily_snapshots` 保存行情、来源、冲突、平台申购规则、审计及可重建快照。
 
 ## 发给另一台电脑
 

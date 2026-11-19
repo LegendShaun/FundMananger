@@ -12,13 +12,17 @@ from ledger import day_string
 from scheduler import today
 
 FORMAT = "FundManager"
-VERSION = 5
+VERSION = 6
 LEGACY_OPTIONAL = {"plan_versions": "fixed_fee", "transactions": "declared"}
 TABLES = (
     "funds", "platforms", "initial_holdings", "plans", "plan_versions", "plan_events",
-    "market_days", "quote_sources", "quote_conflicts", "executions", "fee_schedules",
+    "market_days", "quote_sources", "quote_conflicts", "subscription_rules", "executions", "fee_schedules",
     "transactions", "execution_overrides", "corrections", "daily_snapshots", "app_settings",
 )
+
+
+def backup_tables(version):
+    return (table for table in TABLES if version >= 6 or table != "subscription_rules")
 
 
 def columns(db, table):
@@ -35,6 +39,7 @@ def inspect(db):
     for table, dates, numbers in (
         ("initial_holdings", ("day",), ("shares", "cost")),
         ("market_days", ("day",), ("nav",)),
+        ("subscription_rules", ("day",), ("daily_limit",)),
         ("transactions", ("day", "confirmed", "record_day", "ex_day"), ("amount", "nav", "shares", "fee", "declared")),
         ("executions", ("day", "confirmed", "application_day"), ("nav", "fee", "shares")),
         ("execution_overrides", ("day", "execution_day", "confirmed"), ("nav", "fee", "shares", "amount")),
@@ -45,8 +50,8 @@ def inspect(db):
                 if row[field] is not None and day_string(row[field]) != row[field]:
                     raise ValueError("日期必须为 YYYY-MM-DD")
             for field in numbers:
-                if row[field] is not None and decimal(row[field]) == 0 and field in {"nav", "shares", "amount"}:
-                    raise ValueError("净值、份额或金额必须大于零")
+                if row[field] is not None and decimal(row[field]) == 0 and field in {"nav", "shares", "amount", "daily_limit"}:
+                    raise ValueError("净值、份额、金额或限额必须大于零")
 
 
     invalid = db.execute("""
@@ -182,14 +187,17 @@ class Backups:
         staged = Application(":memory:")
         try:
             with open(filename, "rb") as stream, closing(load_workbook(stream, read_only=True)) as workbook:
-                if "manifest" not in workbook or not set(TABLES).issubset(workbook.sheetnames):
+                if "manifest" not in workbook:
                     raise ValueError("备份文件格式不兼容")
                 metadata = next(workbook["manifest"].values, ())
-                if metadata not in ((FORMAT, 1), (FORMAT, 2), (FORMAT, 3), (FORMAT, 4), (FORMAT, VERSION)):
+                if metadata not in ((FORMAT, 1), (FORMAT, 2), (FORMAT, 3), (FORMAT, 4), (FORMAT, 5), (FORMAT, VERSION)):
                     raise ValueError("备份文件版本不兼容")
                 version = metadata[1]
+                tables = tuple(backup_tables(version))
+                if not set(tables).issubset(workbook.sheetnames):
+                    raise ValueError("备份文件格式不兼容")
                 with staged.store.write() as db:
-                    for table in TABLES:
+                    for table in tables:
                         header = header_for(db, table, version)
                         rows = workbook[table].iter_rows(max_col=len(header))
                         if [cell.value for cell in next(rows, ())] != header:
@@ -214,11 +222,11 @@ class Backups:
             with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as source:
                 source.execute("PRAGMA trusted_schema=OFF")
                 version = source.execute("PRAGMA user_version").fetchone()[0]
-                if version not in {1, 2, 3, 4, VERSION}:
+                if version not in {1, 2, 3, 4, 5, VERSION}:
                     raise ValueError("数据库备份版本不兼容")
                 table_types = {row[1]: row[2] for row in source.execute("PRAGMA table_list")}
                 with staged.store.write() as db:
-                    for table in TABLES:
+                    for table in backup_tables(version):
                         header = header_for(db, table, version)
                         if table_types.get(table) != "table" or columns(source, table) != header:
                             raise ValueError(f"{table} 结构不兼容")
