@@ -20,7 +20,9 @@ class PlanTests(unittest.TestCase):
         plans = Plans(store)
         plan = plans.save("000001", platform="A", amount=100)
         with self.assertRaises(ValueError):
-            plans.save("000001")
+            plans.save("000001", amount=125)
+        self.assertEqual(plans.save("000001", amount="100.00"), plan)
+        self.assertEqual(plans.save("000001", plan=plan, day=2), plan)
         plans.change_state(plan, "paused")
         plans.change_state(plan, "running")
         plans.save("000001", plan=plan, amount=200)
@@ -31,3 +33,18 @@ class PlanTests(unittest.TestCase):
         self.assertNotEqual(plan, new_plan)
         self.assertEqual([row[0] for row in store.db.execute(
             "SELECT amount FROM plan_versions ORDER BY plan,version")], ["100","200","200"])
+
+    def test_merge_keeps_execution_references(self):
+        from application import Application
+
+        app = Application(":memory:")
+        self.addCleanup(app.close)
+        app.store.save_fund("000001", "Fund")
+        plan = app.plans.save("000001", platform="A", amount=100)
+        app.plans.save("000001", plan=plan, amount=125)
+        with app.store.write() as db:
+            db.execute("UPDATE plan_versions SET amount='100.00' WHERE version=2")
+        app.simulation.check(plan, "2026-11-19", 2)
+        self.assertEqual(app.plans.merge_duplicate_versions(), 1)
+        self.assertEqual(app.plans.merge_duplicate_versions(), 0)
+        self.assertEqual(app.store.db.execute("SELECT version FROM executions").fetchone()[0], 1)

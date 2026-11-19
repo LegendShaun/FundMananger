@@ -15,6 +15,16 @@ def schedule(start, end, frequency, day=1, month_end=True):
         current += timedelta(days=1)
 
 
+def plan_terms(values):
+    frequency = values["frequency"]
+    fixed = values["fixed_fee"]
+    return (values["platform"], decimal(values["amount"]), frequency,
+            values["day"] if frequency != "daily" else None,
+            decimal(values["rate"]), decimal(values["discount"]),
+            bool(values["month_end"]) if frequency == "monthly" else None,
+            decimal(fixed) if fixed not in (None, "") else None, values["confirmation_days"])
+
+
 class Plans:
     def __init__(self, store):
         self.store = store
@@ -48,7 +58,8 @@ class Plans:
         with self.store.write() as db:
             previous = db.execute("""
                 SELECT v.* FROM plan_versions v JOIN plans p ON p.id=v.plan
-                WHERE p.fund=? AND (? IS NULL OR p.id=?) ORDER BY p.id DESC,v.version DESC LIMIT 1
+                WHERE p.fund=? AND (? IS NULL OR p.id=?)
+                ORDER BY (p.state!='ended') DESC,p.id DESC,v.version DESC LIMIT 1
             """, (fund, plan, plan)).fetchone()
             options = dict(platform="", amount=0, frequency="daily", day=1, rate=0, discount=10,
                            month_end=True, fixed_fee=None, confirmation_days=1)
@@ -71,16 +82,20 @@ class Plans:
             active = db.execute("SELECT archived FROM funds WHERE code=?", (fund,)).fetchone()
             if not active or active["archived"]:
                 raise ValueError("Select an active fund")
+            options.update(platform=platform, day=day, confirmation_days=confirmation_days)
+            current = db.execute("SELECT id FROM plans WHERE fund=? AND state!='ended'", (fund,)).fetchone()
+            if plan is not None and (not current or current["id"] != plan or not previous):
+                raise ValueError("Select an active plan")
+            if current and previous and previous["plan"] == current["id"] and plan_terms(previous) == plan_terms(options):
+                return current["id"]
+            if plan is None and current:
+                raise ValueError("This fund already has an active plan")
             version = 1
             if plan is None:
-                if db.execute("SELECT 1 FROM plans WHERE fund=? AND state!='ended'", (fund,)).fetchone():
-                    raise ValueError("This fund already has an active plan")
                 plan = db.execute("INSERT INTO plans(fund,created,state) VALUES (?,?,'running')",
                                   (fund, now)).lastrowid
                 db.execute("INSERT INTO plan_events(plan,effective,state) VALUES (?,?,'running')", (plan, now))
             else:
-                if not previous or db.execute("SELECT state FROM plans WHERE id=?", (plan,)).fetchone()[0] == "ended":
-                    raise ValueError("Select an active plan")
                 version = previous["version"] + 1
             db.execute("INSERT OR IGNORE INTO platforms VALUES (?)", (platform,))
             db.execute("""
@@ -91,6 +106,21 @@ class Plans:
                   str(discount), int(bool(options["month_end"])), str(fixed) if fixed is not None else None,
                   confirmation_days))
             return plan
+
+    def merge_duplicate_versions(self):
+        with self.store.write() as db:
+            kept = None
+            merged = 0
+            for row in db.execute("SELECT * FROM plan_versions ORDER BY plan,version").fetchall():
+                terms = (row["plan"], plan_terms(row))
+                if kept is None or terms != kept[0]:
+                    kept = (terms, row["version"])
+                    continue
+                db.execute("UPDATE executions SET version=? WHERE plan=? AND version=?",
+                           (kept[1], row["plan"], row["version"]))
+                db.execute("DELETE FROM plan_versions WHERE plan=? AND version=?", (row["plan"], row["version"]))
+                merged += 1
+            return merged
 
     def change_state(self, plan, state):
         with self.store.write() as db:
