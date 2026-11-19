@@ -14,9 +14,21 @@ from scheduler import today
 from ui_common import Work, attempt, button, confirmed, display_time, fields, fmt, iso, populate, selected, table
 
 STATE = {"running": "运行中", "paused": "已暂停", "ended": "已终止"}
-STATUS = {"pending": "待检查", "waiting_nav": "待净值", "failed": "失败", "filled": "模拟成交"}
+STATUS = {"waiting_nav": "等待当日净值", "failed": "未成交（休市或暂停申购）", "filled": "模拟成交"}
 KINDS = {"initial": "初始持仓", "buy": "买入", "sell": "卖出", "cash": "现金分红", "reinvest": "红利再投资"}
 FUND_SORT_COLUMNS = {1: "name", 5: "value", 6: "unrealized", 7: "unrealized_pct"}
+
+
+def execution_status(row):
+    if row["failed"]:
+        return "已修正为未成交"
+    if row["status"] == "pending":
+        if row["conflict"]:
+            return "待核对行情来源"
+        if row["market_nav"] is not None:
+            return "待核实申购状态或限额"
+        return "待获取当日申购状态和净值"
+    return STATUS[row["status"]] + ("（已修正）" if row["overridden"] else "")
 
 
 def toolbar(*widgets):
@@ -28,9 +40,10 @@ def toolbar(*widgets):
 
 
 class FundPage(QStackedWidget):
-    def __init__(self, app, lookup, on_change, on_add):
+    def __init__(self, app, lookup, on_change, on_quote_refresh):
         super().__init__()
-        self.app, self.lookup, self.on_change, self.on_add = app, lookup, on_change, on_add
+        self.app, self.lookup, self.on_change = app, lookup, on_change
+        self.on_quote_refresh = on_quote_refresh
         self.catalog_path = None if app.path == ":memory:" else Path(app.path).parent / CACHE_NAME
         self.catalog = self.catalog_form = self.catalog_worker = None
         self.catalog_fresh = False
@@ -61,7 +74,7 @@ class FundPage(QStackedWidget):
         ))
         layout.addWidget(self.list)
         self.addWidget(listing)
-        self.detail = FundDetail(app, self.changed)
+        self.detail = FundDetail(app, self.changed, on_quote_refresh)
         self.detail.back.clicked.connect(lambda: self.setCurrentIndex(0))
         self.addWidget(self.detail)
 
@@ -178,7 +191,7 @@ class FundPage(QStackedWidget):
             allow_skip=True,
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.on_add(form["code"])
+            self.on_quote_refresh(form["code"])
         dialog.deleteLater()
 
     def edit(self):
@@ -236,9 +249,9 @@ class FundPage(QStackedWidget):
 
 
 class FundDetail(QWidget):
-    def __init__(self, app, changed):
+    def __init__(self, app, changed, plan_saved):
         super().__init__()
-        self.app, self.changed = app, changed
+        self.app, self.changed, self.plan_saved = app, changed, plan_saved
         self.db, self.code = app.store.db, None
         layout = QVBoxLayout(self)
         self.back, self.title = button("返回基金列表", lambda: None), QLabel()
@@ -253,12 +266,16 @@ class FundDetail(QWidget):
         self.plans = table(["编号", "版本", "状态", "平台", "金额", "频率", "原费率", "折扣", "固定费", "生效时间"])
         self.preview = QLabel()
         self.preview.setWordWrap(True)
+        self.execution_summary = QLabel()
+        self.execution_summary.setWordWrap(True)
         plan = self.tab("定投计划", self.plans, button("新建／编辑计划", self.plan),
                         button("暂停", lambda: self.state("paused")), button("恢复", lambda: self.state("running")),
-                        button("终止", lambda: self.state("ended")))
+                        button("终止", lambda: self.state("ended")),
+                        button("查看模拟定投记录", lambda: self.tabs.setCurrentWidget(self.execution_tab)))
+        plan.layout().addWidget(self.execution_summary)
         plan.layout().addWidget(self.preview)
         self.executions = table(["计划", "版本", "计划日期", "成交日期", "平台", "状态", "金额", "净值", "费", "份额"])
-        self.tab("模拟定投记录", self.executions, button("修正所选模拟成交", self.correct))
+        self.execution_tab = self.tab("模拟定投记录", self.executions, button("修正所选模拟成交", self.correct))
         self.transactions = table(["来源", "平台", "类型", "申请日期", "确认日期", "金额", "净值", "份额", "费用"])
         self.tab("交易与分红", self.transactions, *[button(KINDS[kind], lambda _, k=kind: self.trade(k))
                                              for kind in ("buy", "sell", "cash", "reinvest")],
@@ -309,17 +326,23 @@ class FundDetail(QWidget):
             SELECT e.*, o.plan overridden, o.failed, COALESCE(o.day,e.day) actual_day,
                 COALESCE(o.amount,v.amount) amount, COALESCE(o.platform,v.platform) platform,
                 COALESCE(o.nav,e.nav) actual_nav, COALESCE(o.shares,e.shares) actual_shares,
-                COALESCE(o.fee,e.fee) actual_fee
+                COALESCE(o.fee,e.fee) actual_fee, m.nav market_nav, x.day IS NOT NULL AS conflict
             FROM plans p JOIN executions e ON p.id=e.plan
             JOIN plan_versions v ON v.plan=e.plan AND v.version=e.version
             LEFT JOIN execution_overrides o ON o.plan=e.plan AND o.execution_day=e.day
+            LEFT JOIN market_days m ON m.fund=p.fund AND m.day=e.day
+            LEFT JOIN quote_conflicts x ON x.fund=p.fund AND x.day=e.day
             WHERE p.fund=? ORDER BY e.day DESC,e.plan DESC
         """, (self.code,)).fetchall()
+        day = iso()
+        recent = next((row for row in records if row["day"] == day), None)
+        state = execution_status(recent) if recent else "今日未安排定投"
+        self.execution_summary.setText(f"{display_time(day)} · {state}")
+        self.execution_summary.setVisible(bool(versions))
         self.execution_rows = {f'{row["plan"]}/{row["day"]}': row for row in records}
         populate(self.executions, [(row["plan"], row["version"], display_time(row["day"]),
-                                   display_time(row["actual_day"]), row["platform"],
-                                   "已修正为失败" if row["failed"] else STATUS[row["status"]]
-                                   + ("（已修正）" if row["overridden"] else ""), fmt(row["amount"]),
+                                   display_time(row["actual_day"]) if row["status"] == "filled" and not row["failed"] else None,
+                                   row["platform"], execution_status(row), fmt(row["amount"]),
                                    fmt(row["actual_nav"], 4), fmt(row["actual_fee"]), fmt(row["actual_shares"], 4))
                                   for row in records], list(self.execution_rows))
         events = self.app.ledger.events(fund=self.code)
@@ -378,7 +401,7 @@ class FundDetail(QWidget):
             lambda entry: self.app.plans.save(self.code, plan=plan_id, **entry),
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.changed()
+            self.plan_saved(self.code)
         dialog.deleteLater()
 
     def state(self, state):

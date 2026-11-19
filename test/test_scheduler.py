@@ -8,6 +8,29 @@ from simulation import Simulation
 
 
 class SchedulerTests(unittest.TestCase):
+    def test_plan_created_before_dawn_uses_the_same_beijing_trading_date(self):
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        store.save_fund("000001", "Fund")
+        plan = Plans(store).save("000001", platform="A", amount=100)
+        sim = Simulation(store)
+        scheduler = Scheduler(sim)
+        day = date(2026, 11, 19)
+        with store.write() as db:
+            created = "2026-11-18T17:25:00+00:00"
+            db.execute("UPDATE plans SET created=?", (created,))
+            db.execute("UPDATE plan_versions SET effective=?", (created,))
+            db.execute("UPDATE plan_events SET effective=?", (created,))
+        sim.record_market_day("000001", "2026-11-18", subscription_open=True, nav=5)
+        self.assertEqual(scheduler.run(day), {(plan, day): "pending"})
+        sim.record_market_day("000001", day.isoformat(), subscription_open=True)
+        self.assertEqual(scheduler.run(day), {(plan, day): "waiting_nav"})
+        sim.record_market_day("000001", day.isoformat(), nav=4)
+        self.assertEqual(scheduler.run(day), {(plan, day): "filled"})
+        row = store.db.execute("SELECT day, nav, shares FROM executions").fetchone()
+        self.assertEqual(tuple(row), (day.isoformat(), "4", "25"))
+        self.assertEqual(scheduler.run(day), {})
+
     def test_pause_skip_resume_and_delayed_nav(self):
         store = Store(":memory:")
         self.addCleanup(store.db.close)

@@ -51,7 +51,7 @@ class Window(QMainWindow):
     def __init__(self, app, autostart=True):
         super().__init__()
         self.app, self.worker = app, None
-        self.new_funds_to_refresh = set()
+        self.funds_to_refresh = set()
         self.next_database = None
         self.setWindowTitle("个人基金定投管理系统")
         self.resize(1230, 780)
@@ -72,7 +72,7 @@ class Window(QMainWindow):
         self.stack = QStackedWidget()
         layout.addWidget(self.stack, 1)
         self.dashboard = Dashboard(app)
-        self.funds = FundPage(app, self.lookup, self.changed, self.fund_added)
+        self.funds = FundPage(app, self.lookup, self.changed, self.changed_with_quote_refresh)
         self.data = DataPage(app, self.changed, lambda: self.poll(forced=True), self.busy)
         self.settings = SettingsPage(app, self.changed, self.relocate_database)
         for page in (self.dashboard, self.funds, self.data, self.settings):
@@ -108,15 +108,15 @@ class Window(QMainWindow):
     def changed(self):
         attempt(self, lambda: self.app.scheduler.run(), self.refresh)
 
-    def fund_added(self, code):
+    def changed_with_quote_refresh(self, code):
         self.changed()
-        self.new_funds_to_refresh.add(code)
-        self.refresh_new_quotes()
+        self.funds_to_refresh.add(code)
+        self.refresh_queued_quotes()
 
-    def refresh_new_quotes(self):
-        if not self.busy() and self.new_funds_to_refresh:
-            codes = tuple(sorted(self.new_funds_to_refresh))
-            self.new_funds_to_refresh.clear()
+    def refresh_queued_quotes(self):
+        if not self.busy() and self.funds_to_refresh:
+            codes = tuple(sorted(self.funds_to_refresh))
+            self.funds_to_refresh.clear()
             self.poll(codes=codes)
 
     def start_work(self, task, callback):
@@ -132,8 +132,8 @@ class Window(QMainWindow):
     def work_finished(self):
         worker, self.worker = self.worker, None
         worker.deleteLater()
-        if self.new_funds_to_refresh:
-            QTimer.singleShot(0, self.refresh_new_quotes)
+        if self.funds_to_refresh:
+            QTimer.singleShot(0, self.refresh_queued_quotes)
 
     def lookup(self, code, accept):
         config = self.app.settings()
