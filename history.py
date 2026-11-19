@@ -137,12 +137,22 @@ class History:
                            ((row.day, fund or "", platform or "", json.dumps(vars(row), default=str))
                             for row in self.series(start, end, fund=fund, platform=platform)))
 
+    def timeline(self, start, end, **filters):
+        start = date.fromisoformat(day_string(start))
+        end = date.fromisoformat(day_string(end))
+        if start > end:
+            raise ValueError("开始日期必须早于结束日期")
+        baseline = start - timedelta(days=1) if start > date.min else start
+        snapshots = self.series(baseline, end, **filters)
+        previous = next(snapshots) if baseline < start else None
+        for current in snapshots:
+            differences = {}
+            for key, field in (("nav", "nav"), ("unrealized", "unrealized"),
+                               ("invested", "invested"), ("investment_profit", "cumulative")):
+                before, after = getattr(previous, field, None), getattr(current, field)
+                differences[key] = after - before if before is not None and after is not None else None
+            yield current, differences
+            previous = current
+
     def changes(self, day, **filters):
-        day = date.fromisoformat(day_string(day))
-        current = self.at(day, **filters)
-        previous = self.at(day - timedelta(days=1), **filters)
-        def change(field):
-            left, right = getattr(current, field), getattr(previous, field)
-            return left - right if left is not None and right is not None else None
-        return dict(nav=change("nav"), unrealized=change("unrealized"),
-                    invested=change("invested"), investment_profit=change("cumulative"))
+        return next(self.timeline(day, day, **filters))[1]

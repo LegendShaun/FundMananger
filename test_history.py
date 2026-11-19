@@ -29,6 +29,40 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual([row.day for row in history.series("2026-01-02", "2026-01-31")
                           if row.holding_observed], ["2026-01-08", "2026-01-15"])
 
+    def test_daily_profit_uses_previous_day_and_excludes_new_principal(self):
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        Plans(store)
+        Simulation(store)
+        ledger = Ledger(store)
+        market = Market(ledger)
+        history = History(ledger)
+        store.save_fund("000001", "Fund", holdings=[("A", "2026-01-01", 10, 10, 1)])
+        market.manual("000001", "2026-01-01", nav=1)
+        market.manual("000001", "2026-01-02", nav=2)
+        ledger.record("000001", "A", "buy", "2026-01-02", amount=20, nav=2)
+        ledger.record("000001", "A", "cash", "2026-01-03", amount=3)
+        timeline = list(history.timeline("2026-01-02", "2026-01-04", fund="000001", platform="A"))
+        self.assertEqual([(row.day, changes["investment_profit"], changes["invested"])
+                          for row, changes in timeline if row.holding_observed],
+                         [("2026-01-02", 10, 20), ("2026-01-03", 3, 0)])
+        [(_, no_data)] = history.timeline("2026-01-02", "2026-01-02", platform="B")
+        self.assertEqual(no_data["investment_profit"], 0)
+
+    def test_daily_profit_is_unavailable_without_a_previous_valuation(self):
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        Plans(store)
+        Simulation(store)
+        ledger = Ledger(store)
+        market = Market(ledger)
+        history = History(ledger)
+        store.save_fund("000001", "Fund", holdings=[("A", "2026-01-01", 10, 10, 1)])
+        market.manual("000001", "2026-01-03", nav=2)
+        [(snapshot, changes)] = history.timeline("2026-01-03", "2026-01-03")
+        self.assertEqual(snapshot.cumulative, 10)
+        self.assertIsNone(changes["investment_profit"])
+
     def test_cash_flows_and_historical_revaluation(self):
         store = Store(":memory:")
         self.addCleanup(store.db.close)

@@ -4,10 +4,10 @@ from datetime import date
 from PySide6.QtCore import QDate, QPointF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (QComboBox, QDateEdit, QFormLayout, QGridLayout, QHBoxLayout,
-                               QLabel, QVBoxLayout, QWidget)
+                               QLabel, QTabWidget, QVBoxLayout, QWidget)
 
 from scheduler import today
-from ui_common import attempt, button, fmt
+from ui_common import attempt, button, fmt, populate, table
 
 COLORS = ("#54dfc0", "#78a6ff", "#f6bb79", "#be9fff", "#ed95ac")
 
@@ -110,7 +110,6 @@ class Dashboard(QWidget):
             self.line_mode.addItem("持仓成本与持仓收益", "profit")
             self.line_mode.addItem("净值与平均成本", "price")
         self.line_mode.currentIndexChanged.connect(lambda: attempt(self, self.render))
-        layout.addWidget(self.line_mode)
         summary = QGridLayout()
         self.labels = [
             ("value", "持仓市值"), ("cost", "持仓成本"), ("unrealized", "持仓收益"), ("cumulative", "累计投资收益"),
@@ -128,8 +127,23 @@ class Dashboard(QWidget):
         self.change = QLabel()
         self.change.setWordWrap(True)
         layout.addWidget(self.change)
+        self.views = QTabWidget()
+        trend_page = QWidget()
+        trend_layout = QVBoxLayout(trend_page)
         self.chart = Trend()
-        layout.addWidget(self.chart, 1)
+        trend_layout.addWidget(self.line_mode)
+        trend_layout.addWidget(self.chart, 1)
+        self.views.addTab(trend_page, "持仓曲线")
+
+        details_page = QWidget()
+        details_layout = QVBoxLayout(details_page)
+        self.daily_table = table(["日期", "当日收益（元）", "累计收益（元）", "当日投入（元）", "持仓市值（元）"])
+        self.daily_table.horizontalHeaderItem(1).setToolTip("当日累计投资收益减去前一日累计投资收益")
+        self.daily_empty = QLabel("所选区间暂无每日收益记录。")
+        details_layout.addWidget(self.daily_empty)
+        details_layout.addWidget(self.daily_table, 1)
+        self.views.addTab(details_page, "每日收益明细")
+        layout.addWidget(self.views, 1)
         foot = QLabel("累计收益率分母为累计外部买入投入减累计卖出净入账，分母非正时显示 —。历史估值使用截至当日最近一次有效净值。")
         foot.setWordWrap(True)
         layout.addWidget(foot)
@@ -167,8 +181,8 @@ class Dashboard(QWidget):
             self.start.setDate(QDate.fromString(start, "yyyy-MM-dd"))
             self.end.setDate(QDate.fromString(end, "yyyy-MM-dd"))
         filters = dict(fund=self.fund.currentData(), platform=self.platform.currentData())
-        rows = list(self.app.history.series(start, end, **filters))
-        row = rows[-1]
+        timeline = list(self.app.history.timeline(start, end, **filters))
+        row, changes = timeline[-1]
         for key, metric in self.metrics.items():
             value = getattr(row, key)
             if key in {"shares", "average"} and filters["fund"] is None:
@@ -180,7 +194,6 @@ class Dashboard(QWidget):
             nav_hint = " · 有持仓缺少净值，暂无法估值。可在数据管理刷新"
         elif filters["fund"] is not None and row.nav is None:
             nav_hint = " · 暂无净值，可在数据管理刷新"
-        changes = self.app.history.changes(end, **filters)
         self.change.setText(f"{end}  净值变化 {fmt(changes['nav'], 4)} · 持仓收益变化 {fmt(changes['unrealized'])} · "
                             f"新增投入 {fmt(changes['invested'])} · 累计收益变化 {fmt(changes['investment_profit'])}"
                             + (f" · 最近净值 {row.nav_day}" if row.nav_day else "")
@@ -192,6 +205,13 @@ class Dashboard(QWidget):
             "price": [("单位净值", "nav"), ("平均成本", "average")],
         }
         mode = self.line_mode.currentData()
-        samples = [sample for sample in rows
+        samples = [sample for sample, _ in timeline
                    if (sample.nav_day == sample.day if mode == "price" else sample.holding_observed)]
         self.chart.display(samples, lines[mode])
+        daily_rows = [
+            (sample.day, fmt(delta["investment_profit"]), fmt(sample.cumulative),
+             fmt(delta["invested"]), fmt(sample.value))
+            for sample, delta in reversed(timeline) if sample.holding_observed
+        ]
+        populate(self.daily_table, daily_rows)
+        self.daily_empty.setVisible(not daily_rows)
