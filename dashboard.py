@@ -186,29 +186,37 @@ class Dashboard(QWidget):
         timeline = list(self.app.history.timeline(start, end, **filters))
         row, changes = timeline[-1]
         fund, platform = filters["fund"], filters["platform"]
-        codes = {fund} if fund else {
-            event["fund"] for event in self.app.ledger.events(platform=platform, through=end)
-        }
-        by_day, latest = {}, []
+        first_holdings = {}
+        for event in self.app.ledger.events(fund=fund, platform=platform, through=end):
+            first_holdings.setdefault(event["fund"], event["confirmed"])
+        codes = {fund} if fund else first_holdings.keys()
+        by_day = {day: [] for day in first_holdings.values()}
+        latest = []
         for code in codes:
-            entries = list(self.app.history.nav_profits(end, fund=code, platform=platform))
+            entries = [entry for entry in self.app.history.nav_profits(end, fund=code, platform=platform)
+                       if date.fromisoformat(entry.day).weekday() < 5]
             if entries:
                 latest.append(entries[-1])
             for entry in entries:
-                by_day.setdefault(entry.day, []).append(entry.profit)
-        profits = [entry.profit for entry in latest if entry.profit is not None]
-        daily_profit = sum(profits) if profits else None
-        caption = "日收益" if fund else "各基金最新日收益合计"
+                if entry.profit is not None:
+                    by_day.setdefault(entry.day, []).append(entry.profit)
+        daily_profit = None
+        caption = "日收益"
         if fund and latest:
+            daily_profit = latest[0].profit
             caption = f"{caption}（{display_time(latest[0].day)}）"
-        elif not fund and period == -1:
-            dated = [entry for entry in latest if entry.day == end]
-            values = [entry.profit for entry in dated if entry.profit is not None]
+        elif not fund:
+            profit_day = end if period == -1 else max(
+                (day for day, profits in by_day.items() if any(profit is not None for profit in profits)),
+                default=None,
+            )
+            values = [profit for profit in by_day.get(profit_day, ()) if profit is not None]
             daily_profit = sum(values) if values else None
-            pending = len(codes) - len(dated)
-            caption = f"{display_time(end)} 日收益"
-            if pending:
-                caption += f"（{pending} 只基金待更新）"
+            if profit_day:
+                caption = f"日收益（{display_time(profit_day)}）"
+                pending = len(codes) - len(values)
+                if pending:
+                    caption += f" · {pending} 只基金待更新"
         self.daily_profit_caption.setText(caption)
         for key, metric in self.metrics.items():
             value = daily_profit if key == "daily_profit" else getattr(row, key)
@@ -223,7 +231,8 @@ class Dashboard(QWidget):
             nav_hint = " · 暂无净值，可在数据管理刷新"
         if fund and latest:
             entry = latest[0]
-            nav_hint += (f" · 上一有效净值 {fmt(entry.previous_nav, 4)}"
+            nav_hint += (f" · 日收益采用净值日期 {display_time(entry.nav_day)}"
+                         f" · 上一有效净值 {fmt(entry.previous_nav, 4)}"
                          f" · 日收益率 {fmt(entry.return_pct)}"
                          + ("%" if entry.return_pct is not None else "")
                          + (f" · 最近数据更新时间 {display_time(entry.updated)}" if entry.updated else ""))
@@ -241,11 +250,16 @@ class Dashboard(QWidget):
         samples = [sample for sample, _ in timeline
                    if (sample.nav_day == sample.day if mode == "price" else sample.holding_observed)]
         self.chart.display(samples, lines[mode])
-        daily_rows = [
-            (display_time(sample.day), fmt(sum(values)) if values else "—", fmt(sample.cumulative),
-             fmt(delta["invested"]), fmt(sample.value))
-            for sample, delta in reversed(timeline) if sample.day in by_day
-            for values in [[value for value in by_day[sample.day] if value is not None]]
-        ]
+        daily_rows = []
+        holding_start = first_holdings.get(fund)
+        for sample, delta in reversed(timeline):
+            if date.fromisoformat(sample.day).weekday() >= 5:
+                continue
+            if sample.day not in by_day and not (holding_start and sample.day >= holding_start):
+                continue
+            values = by_day.get(sample.day, ())
+            profit = fmt(sum(values)) if values else "—"
+            daily_rows.append((display_time(sample.day), profit, fmt(sample.cumulative),
+                               fmt(delta["invested"]), fmt(sample.value)))
         populate(self.daily_table, daily_rows)
         self.daily_empty.setVisible(not daily_rows)

@@ -1,26 +1,30 @@
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
+from time import monotonic
 
-from PySide6.QtCore import QCollator, QLocale, Qt
+from PySide6.QtCore import QCollator, QDate, QLocale, Qt
 from PySide6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QLabel, QMessageBox,
                                QStackedWidget, QTabWidget, QVBoxLayout, QWidget)
 
 from correction_form import CorrectionForm
 from dashboard import Dashboard
 from direct_sources import direct_source
+from exchange_calendar import exchange_closed
 from fund_catalog import CACHE_NAME, fetch_catalog, read_catalog
 from fund_form import FundForm
 from holding_form import InitialHoldingForm
 from plan_form import FREQUENCIES, PlanForm
 from scheduler import local_day, today
-from ui_common import ISO_DATE, Work, attempt, button, confirmed, display_time, fields, fmt, fmt_shares, iso, populate, selected, table
+from ui_common import (ISO_DATE, Work, attempt, button, confirmed, date_editor, display_time,
+                       fields, fmt, fmt_shares, iso, populate, selected, table)
 
 STATE = {"running": "运行中", "paused": "已暂停", "ended": "已终止"}
 STATUS = {"waiting_nav": "等待申购日净值", "waiting_confirmation": "等待份额确认",
           "failed": "模拟申购受限或未成交", "filled": "模拟已确认"}
 KINDS = {"initial": "初始持仓", "buy": "买入", "sell": "卖出", "cash": "现金分红", "reinvest": "红利再投资"}
-FUND_SORT_COLUMNS = {1: "name", 5: "value", 6: "unrealized", 7: "daily_profit", 9: "unrealized_pct"}
+FUND_SORT_COLUMNS = {1: "name", 3: "shares", 4: "cost", 5: "value", 6: "unrealized",
+                     7: "daily_profit", 9: "unrealized_pct"}
 EXECUTION_HEADERS = ["计划", "版本", "计划日期", "申购日期", "确认日期", "平台",
                      "状态", "金额", "申购日净值", "费", "确认份额", "申购规则来源"]
 
@@ -106,6 +110,7 @@ def toolbar(*widgets):
 class FundPage(QStackedWidget):
     def __init__(self, app, lookup, on_change, on_quote_refresh, lookup_nav):
         super().__init__()
+        self.detail_retry_after = {}
         self.app, self.lookup, self.on_change = app, lookup, on_change
         self.on_quote_refresh = on_quote_refresh
         self.catalog_path = None if app.path == ":memory:" else Path(app.path).parent / CACHE_NAME
@@ -115,6 +120,11 @@ class FundPage(QStackedWidget):
         layout = QVBoxLayout(listing)
         self.archived = QCheckBox("查看已归档")
         self.archived.toggled.connect(self.refresh)
+        self.use_profit_date = QCheckBox("指定收益日期")
+        self.profit_date = date_editor((date.fromisoformat(iso()) - timedelta(days=1)).isoformat())
+        self.profit_date.setMaximumDate(QDate.fromString(iso(), ISO_DATE))
+        self.use_profit_date.toggled.connect(self.refresh)
+        self.profit_date.dateChanged.connect(self.apply_profit_date)
         self.list = table(["基金代码", "基金名称", "添加日期", "份额", "持仓成本", "市值",
                            "持仓收益额", "日收益", "收益日期", "持仓收益率"])
         self.sort_column, self.sort_descending = None, False
@@ -136,22 +146,32 @@ class FundPage(QStackedWidget):
             button("归档／启用", self.archive), button("删除", self.delete),
             self.manual_order, self.archived,
         ))
+        layout.addLayout(toolbar(self.use_profit_date, self.profit_date))
         layout.addWidget(self.list)
         self.addWidget(listing)
         self.detail = FundDetail(app, self.changed, on_quote_refresh, lookup_nav)
         self.detail.back.clicked.connect(lambda: self.setCurrentIndex(0))
         self.addWidget(self.detail)
 
+    def apply_profit_date(self):
+        if self.use_profit_date.isChecked():
+            self.refresh()
+        else:
+            self.use_profit_date.setChecked(True)
+
     def refresh(self):
         old = selected(self.list)
         funds = self.app.store.funds(self.archived.isChecked())
         day = iso()
+        self.profit_date.setMaximumDate(QDate.fromString(day, ISO_DATE))
+        selected_day = self.profit_date.date().toString(ISO_DATE) if self.use_profit_date.isChecked() else None
         records = []
         for row in funds:
             metric = self.app.history.at(day, fund=row["code"])
             latest_profit = None
-            for latest_profit in self.app.history.nav_profits(day, fund=row["code"]):
-                pass
+            for entry in self.app.history.nav_profits(selected_day or day, fund=row["code"]):
+                if selected_day is None or entry.day == selected_day:
+                    latest_profit = entry
             records.append((row, metric, latest_profit))
         if self.sort_column == 1:
             records.sort(key=lambda pair: self.name_collator.sortKey(pair[0]["name"]),
@@ -169,9 +189,11 @@ class FundPage(QStackedWidget):
             available.sort(key=lambda item: item[0], reverse=self.sort_descending)
             records = [record for _, record in available] + missing
         keys = [row["code"] for row, _, _ in records]
-        populate(self.list, [(row["code"], row["name"], display_time(row["added"]), fmt_shares(metric.shares),
+        populate(self.list, [(row["code"], row["name"], display_time(row["initial_day"] or row["added"]),
+                              fmt_shares(metric.shares),
                               fmt(metric.cost), fmt(metric.value), fmt(metric.unrealized),
-                              fmt(latest.profit if latest else None), display_time(latest.day) if latest else None,
+                              fmt(latest.profit if latest else None),
+                              display_time(selected_day or (latest.day if latest else None)),
                               fmt(metric.unrealized_pct) + ("%" if metric.unrealized_pct is not None else ""))
                              for row, metric, latest in records], keys)
         if old in keys:
@@ -303,6 +325,28 @@ class FundPage(QStackedWidget):
         self.detail.tabs.setCurrentWidget(page)
         self.setCurrentIndex(1)
         attempt(self, self.detail.refresh)
+        if self.app.settings().get("auto_refresh", "1") == "1":
+            attempt(self, lambda: self.refresh_missing_navs(code))
+
+    def refresh_missing_navs(self, code):
+        now = monotonic()
+        if now < self.detail_retry_after.get(code, 0):
+            return
+        db = self.app.store.db
+        start = db.execute("SELECT MIN(day) FROM initial_holdings WHERE fund=?", (code,)).fetchone()[0]
+        if start is None:
+            return
+        last = today()
+        available = {row[0] for row in db.execute("""
+            SELECT day FROM market_days WHERE fund=? AND day BETWEEN ? AND ? AND nav IS NOT NULL
+        """, (code, start, last.isoformat()))}
+        current = date.fromisoformat(start)
+        while current <= last:
+            if not exchange_closed(current) and current.isoformat() not in available:
+                self.detail_retry_after[code] = now + 30 * 60
+                self.on_quote_refresh(code)
+                return
+            current += timedelta(days=1)
 
     def move(self, offset):
         code = selected(self.list)
@@ -497,7 +541,9 @@ class FundDetail(QWidget):
             existing=holding,
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            if dialog.day.date().toString(ISO_DATE) < holding["day"]:
+            if dialog.day.date().toString(ISO_DATE) != holding["day"]:
+                if self.code == code:
+                    self.overview.period.setCurrentIndex(self.overview.period.findData(0))
                 self.on_quote_refresh(code)
             else:
                 self.changed()

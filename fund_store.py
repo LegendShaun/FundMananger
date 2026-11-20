@@ -99,8 +99,10 @@ class Store:
                            (code, platform, day, shares, cost))
 
     def funds(self, archived=False):
-        return self.db.execute("SELECT * FROM funds WHERE archived=? ORDER BY position, code",
-                               (int(archived),)).fetchall()
+        return self.db.execute("""
+            SELECT f.*, (SELECT MIN(h.day) FROM initial_holdings h WHERE h.fund=f.code) AS initial_day
+            FROM funds f WHERE archived=? ORDER BY position, code
+        """, (int(archived),)).fetchall()
 
     def archive(self, code, archived=True):
         with self.write() as db:

@@ -7,6 +7,10 @@ import json
 
 from ledger import ZERO, day_string
 
+def uses_next_day_profit(name, kind):
+    description = f"{name} {kind}".upper()
+    return any(marker in description for marker in ("QDII", "海外", "纳斯达克", "NASDAQ"))
+
 
 @dataclass(frozen=True)
 class Snapshot:
@@ -33,6 +37,7 @@ class Snapshot:
 @dataclass(frozen=True)
 class NavProfit:
     day: str
+    nav_day: str
     nav: Decimal
     previous_day: str | None
     previous_nav: Decimal | None
@@ -107,7 +112,7 @@ class History:
         qdii_funds = {
             code for code, name, kind in db.execute(
                 "SELECT code,name,kind FROM funds WHERE ? IS NULL OR code=?", (fund, fund))
-            if "QDII" in f"{name} {kind}".upper() or "海外" in kind
+            if uses_next_day_profit(name, kind)
         }
         quotes = {}
         for code, day, nav in db.execute("""
@@ -192,6 +197,8 @@ class History:
         """Value the ledger on successive published NAV dates, including intervening cash flows."""
         end = day_string(end)
         db = self.store.db
+        profile = db.execute("SELECT name,kind FROM funds WHERE code=?", (fund,)).fetchone()
+        next_day = profile is not None and uses_next_day_profit(*profile)
         quotes = db.execute("""
             SELECT m.day,m.nav,s.updated FROM market_days m LEFT JOIN quote_sources s USING(fund,day)
             WHERE m.fund=? AND m.day<=? AND m.nav IS NOT NULL
@@ -204,6 +211,14 @@ class History:
         accounts, previous, fee_cache = {}, {}, {}
         previous_day = previous_nav = None
         for day, raw_nav, updated in quotes:
+            reporting_date = date.fromisoformat(day)
+            if next_day:
+                reporting_date += timedelta(days=1)
+                if reporting_date.weekday() >= 5:
+                    reporting_date += timedelta(days=7 - reporting_date.weekday())
+            profit_day = reporting_date.isoformat()
+            if profit_day > end:
+                break
             nav = Decimal(raw_nav)
             if not nav.is_finite() or nav <= 0:
                 continue
@@ -215,8 +230,9 @@ class History:
                 event = next(events, None)
             current = {key: account.shares * nav + account.proceeds + account.dividends - account.invested
                        for key, account in accounts.items()}
-            yield NavProfit(day, nav, previous_day, previous_nav, updated,
-                            daily_profit(previous if previous_day else None, current, opening))
+            if accounts:
+                yield NavProfit(profit_day, day, nav, previous_day, previous_nav, updated,
+                                daily_profit(previous if previous_day else None, current, opening))
             previous_day, previous_nav, previous = day, nav, current
 
     def rebuild(self, end, *, fund=None, platform=None):

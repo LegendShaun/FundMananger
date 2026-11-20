@@ -10,7 +10,31 @@ from simulation import Simulation
 
 
 class HistoryTests(unittest.TestCase):
-    def test_nav_profit_uses_actual_qdii_dates_platform_flows_and_corrections(self):
+    def test_nasdaq_name_reports_profit_one_day_after_its_nav_date(self):
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        Plans(store)
+        Simulation(store)
+        ledger = Ledger(store)
+        market = Market(ledger)
+        history = History(ledger)
+        fund = "000099"
+        store.save_fund(fund, "纳斯达克100指数", holdings=[("A", "2026-11-18", 10, 20, 2)])
+        market.manual(fund, "2026-11-18", nav="2")
+        market.manual(fund, "2026-11-19", nav="2.1")
+
+        [opening] = history.nav_profits("2026-11-19", fund=fund)
+        self.assertIsNone(opening.profit)
+        _, profit = history.nav_profits("2026-11-20", fund=fund)
+        self.assertEqual((profit.day, profit.nav_day, profit.previous_day, profit.profit),
+                         ("2026-11-20", "2026-11-19", "2026-11-18", Decimal("1")))
+        market.manual(fund, "2026-11-20", nav="2.3")
+        self.assertEqual(list(history.nav_profits("2026-11-22", fund=fund))[-1], profit)
+        monday = list(history.nav_profits("2026-11-23", fund=fund))[-1]
+        self.assertEqual((monday.day, monday.nav_day, monday.profit),
+                         ("2026-11-23", "2026-11-20", Decimal("2")))
+
+    def test_nav_profit_uses_platform_flows_and_corrections(self):
         store = Store(":memory:")
         self.addCleanup(store.db.close)
         Plans(store)
@@ -19,10 +43,11 @@ class HistoryTests(unittest.TestCase):
         market = Market(ledger)
         history = History(ledger)
         fund = "000001"
-        store.save_fund(fund, "QDII Fund", holdings=[
+        store.save_fund(fund, "Fund", holdings=[
             ("A", "2026-01-01", 10, 10, 1),
             ("B", "2026-01-01", 5, 5, 1),
         ])
+        market.manual(fund, "2025-12-31", nav="0.9")
         market.manual(fund, "2026-01-01", nav=1)
         market.manual(fund, "2026-01-04", nav=2)
         ledger.record(fund, "A", "buy", "2026-01-02", amount=20, nav=2)
@@ -32,6 +57,9 @@ class HistoryTests(unittest.TestCase):
         def latest(platform=None):
             return list(history.nav_profits("2026-01-06", fund=fund, platform=platform))[-1]
 
+        opening, _ = history.nav_profits("2026-01-06", fund=fund)
+        self.assertEqual((opening.day, opening.previous_nav, opening.profit),
+                         ("2026-01-01", Decimal("0.9"), None))
         self.assertEqual((latest().day, latest().previous_day, latest().profit),
                          ("2026-01-04", "2026-01-01", Decimal(17)))
         self.assertEqual((latest("A").profit, latest("B").profit), (12, 5))

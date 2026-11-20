@@ -1,8 +1,9 @@
+from PySide6.QtCore import QDate
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox,
                                QFormLayout, QLabel, QLineEdit, QVBoxLayout)
 
 from fund_store import holding_amounts, round_shares
-from ui_common import ISO_DATE, attempt, date_editor
+from ui_common import ISO_DATE, attempt, date_editor, iso
 
 
 class InitialHoldingForm(QDialog):
@@ -24,6 +25,7 @@ class InitialHoldingForm(QDialog):
         self.platform.setCurrentIndex(-1)
         self.platform.lineEdit().setPlaceholderText("选择已有平台，或输入新平台名称")
         self.day = date_editor(existing["day"] if existing is not None else None)
+        self.day.setMaximumDate(QDate.fromString(iso(), ISO_DATE))
         self.shares, self.cost, self.average = QLineEdit(), QLineEdit(), QLineEdit()
         self.amount_fields = (self.shares, self.cost, self.average)
         if existing is not None:
@@ -84,7 +86,12 @@ class InitialHoldingForm(QDialog):
             self.day.date().toString(ISO_DATE),
             *self.entered_amounts(),
         )
-        attempt(self, lambda: self.save([holding]), super().accept)
+        def save_holding():
+            if holding[1] > iso():
+                raise ValueError("持仓起始日期不能晚于今天，请检查年份。")
+            self.save([holding])
+
+        attempt(self, save_holding, super().accept)
 
     def save_without_holding(self):
         attempt(self, lambda: self.save([]), super().accept)

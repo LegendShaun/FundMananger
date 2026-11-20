@@ -3,10 +3,12 @@ import os
 import unittest
 from unittest.mock import patch
 
+from PySide6.QtCore import QDate
 from PySide6.QtWidgets import QApplication
 
 from application import Application
 from dashboard import Dashboard
+from fund_page import FundPage
 from ui_common import display_time
 
 
@@ -24,7 +26,34 @@ class DisplayTimeTests(unittest.TestCase):
 
 
 class DashboardDailyProfitTests(unittest.TestCase):
-    def test_home_combines_latest_known_profits_and_keeps_actual_nav_dates(self):
+    def test_fund_list_sorts_only_profits_for_the_selected_day(self):
+        with patch.dict(os.environ, {"QT_QPA_PLATFORM": "offscreen"}):
+            qt = QApplication.instance() or QApplication([])
+        app = Application(":memory:")
+        self.addCleanup(app.close)
+        start, selected_day = "2026-11-18", "2026-11-20"
+        for code, nav, day in (("000001", 3, "2026-11-19"), ("000002", "0.8", selected_day),
+                               ("000003", 1, selected_day), ("000004", "1.2", selected_day)):
+            app.store.save_fund(code, code, holdings=[("A", start, 10, 10, 1)])
+            app.market.manual(code, start, nav=1)
+            app.market.manual(code, day, nav=nav)
+
+        with patch("fund_page.iso", return_value=selected_day):
+            page = FundPage(app, None, None, None, None)
+            self.addCleanup(page.close)
+            self.assertTrue(page.profit_date.isEnabled())
+            self.assertEqual(page.profit_date.date(), QDate(2026, 11, 19))
+            page.profit_date.setDate(QDate(2026, 11, 20))
+            self.assertTrue(page.use_profit_date.isChecked())
+            page.sort_by_column(7)
+            self.assertEqual([page.list.item(row, 7).text() for row in range(4)],
+                             ["2.00", "0.00", "-2.00", "—"])
+            page.sort_by_column(7)
+            self.assertEqual([page.list.item(row, 7).text() for row in range(4)],
+                             ["-2.00", "0.00", "2.00", "—"])
+        qt.processEvents()
+
+    def test_home_totals_only_the_latest_date_with_calculated_profits(self):
         with patch.dict(os.environ, {"QT_QPA_PLATFORM": "offscreen"}):
             qt = QApplication.instance() or QApplication([])
         app = Application(":memory:")
@@ -32,7 +61,7 @@ class DashboardDailyProfitTests(unittest.TestCase):
         code = "000001"
         app.store.save_fund(code, "Fund", holdings=[("A", "2026-11-18", 10, 10, 1)])
         other = "000002"
-        app.store.save_fund(other, "QDII Fund", holdings=[("B", "2026-11-18", 10, 10, 1)])
+        app.store.save_fund(other, "Other Fund", holdings=[("B", "2026-11-18", 10, 10, 1)])
         for day, nav in (("2026-11-18", "1"), ("2026-11-19", "1.5")):
             app.market.manual(code, day, nav=nav)
             app.market.manual(other, day, nav=nav)
@@ -41,7 +70,7 @@ class DashboardDailyProfitTests(unittest.TestCase):
             home = Dashboard(app)
             self.addCleanup(home.close)
             home.refresh()
-            self.assertEqual(home.daily_profit_caption.text(), "各基金最新日收益合计")
+            self.assertEqual(home.daily_profit_caption.text(), "日收益（2026年11月19日）")
             self.assertEqual(home.metrics["daily_profit"].text(), "10.00")
             self.assertEqual(home.daily_table.item(0, 0).text(), "2026年11月19日")
             clock.return_value = date(2026, 11, 21)
@@ -50,11 +79,27 @@ class DashboardDailyProfitTests(unittest.TestCase):
 
             app.market.manual(code, "2026-11-20", nav="2.5")
             home.render()
-            self.assertEqual(home.metrics["daily_profit"].text(), "15.00")
+            self.assertEqual(home.daily_profit_caption.text(), "日收益（2026年11月20日） · 1 只基金待更新")
+            self.assertEqual(home.metrics["daily_profit"].text(), "10.00")
             self.assertEqual(home.daily_table.item(0, 0).text(), "2026年11月20日")
             self.assertEqual(home.daily_table.item(0, 1).text(), "10.00")
             home.fund.setCurrentIndex(home.fund.findData(other))
             home.render()
             self.assertEqual(home.daily_profit_caption.text(), "日收益（2026年11月19日）")
             self.assertEqual(home.metrics["daily_profit"].text(), "5.00")
+            app.store.save_fund(other, "纳斯达克100", edit=True)
+            clock.return_value = date(2026, 11, 20)
+            home.render()
+            self.assertEqual(home.daily_table.rowCount(), 3)
+            self.assertEqual(home.daily_table.item(0, 0).text(), "2026年11月20日")
+            self.assertEqual(home.daily_table.item(1, 0).text(), "2026年11月19日")
+            self.assertEqual(home.daily_table.item(1, 1).text(), "—")
+            self.assertEqual(home.daily_table.item(2, 0).text(), "2026年11月18日")
+            self.assertEqual(home.daily_table.item(2, 1).text(), "—")
+            app.market.manual(other, "2026-11-20", nav="2.5")
+            clock.return_value = date(2026, 11, 23)
+            home.render()
+            self.assertEqual(home.daily_table.rowCount(), 4)
+            self.assertEqual(home.daily_table.item(0, 0).text(), "2026年11月23日")
+            self.assertEqual(home.daily_table.item(0, 1).text(), "10.00")
         qt.processEvents()
