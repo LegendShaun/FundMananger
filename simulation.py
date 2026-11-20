@@ -1,4 +1,5 @@
-from datetime import date
+from datetime import date, timedelta
+from exchange_calendar import exchange_closed
 from fund_store import decimal, positive_shares, round_shares
 
 PLATFORM_RULE_REQUIRED = {"支付宝", "支付宝app", "蚂蚁财富", "蚂蚁基金", "同花顺", "同花顺爱基金", "爱基金", "天天基金"}
@@ -120,17 +121,34 @@ class Simulation:
     def confirmation_day(db, fund, day, through, delay, platform=""):
         if delay == 0:
             return day
+        if delay == 2:
+            current = date.fromisoformat(day)
+            cutoff = date.fromisoformat(through)
+            remaining = delay
+            while current < cutoff:
+                current += timedelta(days=1)
+                if not exchange_closed(current):
+                    remaining -= 1
+                    if remaining == 0:
+                        return current.isoformat()
+            return None
         # An effective announcement sets terms but does not show that a later trading day has elapsed.
-        observed = db.execute("""
+        observed = {row["day"] for row in db.execute("""
             SELECT m.day FROM market_days m LEFT JOIN quote_sources s USING(fund,day)
             WHERE m.fund=? AND m.day>? AND m.day<=?
                 AND (m.nav IS NOT NULL OR (m.subscription_open=1 AND s.status_source IS NOT '手动'))
             UNION
             SELECT day FROM subscription_rules WHERE fund=? AND day>? AND day<=? AND platform IN ('',?)
                 AND observed_only=0 AND state IN ('open','limited') AND source NOT LIKE '%官网公告'
-            ORDER BY day LIMIT 1 OFFSET ?
-        """, (fund, day, through, fund, day, through, platform, delay - 1)).fetchone()
-        return observed["day"] if observed else None
+        """, (fund, day, through, fund, day, through, platform))}
+        live_days = db.execute("""
+            SELECT day FROM subscription_rules
+            WHERE fund=? AND platform=? AND platform!='' AND day>? AND day<=?
+                AND observed_only=1 AND state IN ('open','limited')
+        """, (fund, platform, day, through))
+        observed.update(row["day"] for row in live_days if not exchange_closed(date.fromisoformat(row["day"])))
+        days = sorted(observed)
+        return days[delay - 1] if len(days) >= delay else None
 
     def record_market_day(self, fund, day, *, subscription_open=None, nav=None):
         day = date.fromisoformat(day).isoformat()
