@@ -5,11 +5,69 @@ from dca import Plans
 from fund_store import Store
 from history import History
 from ledger import Ledger
-from market import Market
+from market import Feed, Market, Quote
 from simulation import Simulation
 
 
 class HistoryTests(unittest.TestCase):
+    def test_nav_profit_uses_actual_qdii_dates_platform_flows_and_corrections(self):
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        Plans(store)
+        Simulation(store)
+        ledger = Ledger(store)
+        market = Market(ledger)
+        history = History(ledger)
+        fund = "000001"
+        store.save_fund(fund, "QDII Fund", holdings=[
+            ("A", "2026-01-01", 10, 10, 1),
+            ("B", "2026-01-01", 5, 5, 1),
+        ])
+        market.manual(fund, "2026-01-01", nav=1)
+        market.manual(fund, "2026-01-04", nav=2)
+        ledger.record(fund, "A", "buy", "2026-01-02", amount=20, nav=2)
+        ledger.record(fund, "A", "cash", "2026-01-03", amount=3)
+        ledger.record(fund, "A", "sell", "2026-01-04", nav=2, shares=5, fee=1)
+
+        def latest(platform=None):
+            return list(history.nav_profits("2026-01-06", fund=fund, platform=platform))[-1]
+
+        self.assertEqual((latest().day, latest().previous_day, latest().profit),
+                         ("2026-01-04", "2026-01-01", Decimal(17)))
+        self.assertEqual((latest("A").profit, latest("B").profit), (12, 5))
+        market.manual(fund, "2026-01-01", nav="1.2")
+        self.assertEqual(latest().profit, 14)
+
+    def test_failed_and_repeated_refresh_preserve_latest_nav_profit(self):
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        Plans(store)
+        Simulation(store)
+        ledger = Ledger(store)
+        market = Market(ledger)
+        history = History(ledger)
+        fund, first, last = "000001", "2026-01-01", "2026-01-02"
+        store.save_fund(fund, "Fund", holdings=[("A", first, 10, 10, 1)])
+
+        class Source:
+            name = "行情测试"
+            offline = False
+
+            def fetch(self, code, start, end):
+                if self.offline:
+                    raise OSError("offline")
+                return Feed(self.name, [Quote(code, first, "1"), Quote(code, last, "2")])
+
+        source = Source()
+        self.assertFalse(market.refresh(fund, first, last, [source]))
+        expected = list(history.nav_profits(last, fund=fund))
+        self.assertEqual((expected[-1].day, expected[-1].profit), (last, Decimal(10)))
+        self.assertFalse(market.refresh(fund, first, last, [source]))
+        source.offline = True
+        self.assertTrue(market.refresh(fund, first, last, [source]))
+        self.assertEqual(list(history.nav_profits("2026-01-03", fund=fund)), expected)
+        self.assertEqual(list(ledger.events(fund=fund, through=last))[0]["kind"], "initial")
+
     def test_observations_exclude_days_filled_in_for_valuation(self):
         store = Store(":memory:")
         self.addCleanup(store.db.close)

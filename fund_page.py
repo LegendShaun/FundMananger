@@ -148,10 +148,10 @@ class FundPage(QStackedWidget):
         day = iso()
         records = []
         for row in funds:
+            metric = self.app.history.at(day, fund=row["code"])
             latest_profit = None
-            for metric in self.app.history.series(None, day, fund=row["code"]):
-                if metric.daily_profit_observed:
-                    latest_profit = metric
+            for latest_profit in self.app.history.nav_profits(day, fund=row["code"]):
+                pass
             records.append((row, metric, latest_profit))
         if self.sort_column == 1:
             records.sort(key=lambda pair: self.name_collator.sortKey(pair[0]["name"]),
@@ -161,7 +161,7 @@ class FundPage(QStackedWidget):
             available, missing = [], []
             for record in records:
                 _, metric, latest = record
-                value = getattr(latest if field == "daily_profit" else metric, field, None)
+                value = getattr(latest, "profit", None) if field == "daily_profit" else getattr(metric, field)
                 if value is None:
                     missing.append(record)
                 else:
@@ -171,7 +171,7 @@ class FundPage(QStackedWidget):
         keys = [row["code"] for row, _, _ in records]
         populate(self.list, [(row["code"], row["name"], display_time(row["added"]), fmt_shares(metric.shares),
                               fmt(metric.cost), fmt(metric.value), fmt(metric.unrealized),
-                              fmt(latest.daily_profit if latest else None), display_time(latest.day) if latest else None,
+                              fmt(latest.profit if latest else None), display_time(latest.day) if latest else None,
                               fmt(metric.unrealized_pct) + ("%" if metric.unrealized_pct is not None else ""))
                              for row, metric, latest in records], keys)
         if old in keys:

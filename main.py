@@ -5,7 +5,7 @@ import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QTimer, Qt, Signal, Slot
 from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QListWidget, QMainWindow, QMessageBox,
                                QStackedWidget, QVBoxLayout, QWidget)
 
@@ -50,6 +50,8 @@ def sources(config):
 
 
 class Window(QMainWindow):
+    fund_quotes_updated = Signal()
+
     def __init__(self, app, autostart=True):
         super().__init__()
         self.app, self.worker = app, None
@@ -87,6 +89,7 @@ class Window(QMainWindow):
         self.timer = QTimer(self)
         self.timer.setInterval(30 * 60 * 1000)
         self.timer.timeout.connect(self.poll)
+        self.fund_quotes_updated.connect(self.refresh_fund_quotes, Qt.ConnectionType.QueuedConnection)
         if autostart:
             self.timer.start()
             QTimer.singleShot(0, self.poll)
@@ -119,6 +122,11 @@ class Window(QMainWindow):
             self.dca_overview.refresh()
         self.data.refresh()
         self.settings.refresh()
+
+    @Slot()
+    def refresh_fund_quotes(self):
+        attempt(self, self.dashboard.refresh)
+        attempt(self, self.funds.refresh)
 
     def changed(self):
         attempt(self, lambda: self.app.scheduler.run(), self.refresh)
@@ -206,7 +214,8 @@ class Window(QMainWindow):
                 if codes is not None:
                     official = {code: direct for code, direct in official.items() if code in codes}
                 if remote and (active or official):
-                    errors.extend(app.market.update_all(active, codes=codes, direct_sources=official))
+                    errors.extend(app.market.update_all(active, codes=codes, direct_sources=official,
+                                                        on_fund_updated=self.fund_quotes_updated.emit))
                     app.set_settings({"last_refresh": datetime.now(CHINA).isoformat(timespec="minutes"),
                                       "refresh_error": "\n".join(errors[:12])})
                 elif forced or codes is not None:

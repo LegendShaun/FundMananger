@@ -30,6 +30,20 @@ class Snapshot:
     daily_profit: Decimal | None = None
 
 
+@dataclass(frozen=True)
+class NavProfit:
+    day: str
+    nav: Decimal
+    previous_day: str | None
+    previous_nav: Decimal | None
+    updated: str | None
+    profit: Decimal | None
+
+    @property
+    def return_pct(self):
+        return ratio(self.nav - self.previous_nav, self.previous_nav) if self.previous_nav else None
+
+
 def ratio(numerator, denominator):
     return numerator * 100 / denominator if numerator is not None and denominator > 0 else None
 
@@ -173,6 +187,37 @@ class History:
 
     def at(self, day, **filters):
         return next(self.series(day, day, **filters))
+
+    def nav_profits(self, end, *, fund, platform=None):
+        """Value the ledger on successive published NAV dates, including intervening cash flows."""
+        end = day_string(end)
+        db = self.store.db
+        quotes = db.execute("""
+            SELECT m.day,m.nav,s.updated FROM market_days m LEFT JOIN quote_sources s USING(fund,day)
+            WHERE m.fund=? AND m.day<=? AND m.nav IS NOT NULL
+            ORDER BY m.day
+        """, (fund, end)).fetchall()
+        events = iter(self.ledger.events(fund=fund, platform=platform, through=end))
+        event = next(events, None)
+        rules = {row["id"]: (row["basis"], json.loads(row["tiers"]))
+                 for row in db.execute("SELECT * FROM fee_schedules")}
+        accounts, previous, fee_cache = {}, {}, {}
+        previous_day = previous_nav = None
+        for day, raw_nav, updated in quotes:
+            nav = Decimal(raw_nav)
+            if not nav.is_finite() or nav <= 0:
+                continue
+            opening = set()
+            while event is not None and event["confirmed"] <= day:
+                if event["kind"] == "initial":
+                    opening.add((event["fund"], event["platform"]))
+                self.ledger.apply(event, accounts, rules, fee_cache)
+                event = next(events, None)
+            current = {key: account.shares * nav + account.proceeds + account.dividends - account.invested
+                       for key, account in accounts.items()}
+            yield NavProfit(day, nav, previous_day, previous_nav, updated,
+                            daily_profit(previous if previous_day else None, current, opening))
+            previous_day, previous_nav, previous = day, nav, current
 
     def rebuild(self, end, *, fund=None, platform=None):
         end = day_string(end)

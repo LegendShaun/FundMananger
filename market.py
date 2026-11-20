@@ -228,7 +228,7 @@ class Market:
         records = {}
         for item in feed.quotes:
             day = day_string(item.day)
-            if item.code != code or not start <= day <= end or day in records:
+            if item.code != code or not start <= day <= end or day > today().isoformat() or day in records:
                 raise ValueError("基金代码、日期范围或重复净值校验失败")
             nav = decimal(item.nav) if item.nav is not None else None
             if nav == 0 or (item.open is not None and type(item.open) is not bool):
@@ -393,11 +393,19 @@ class Market:
             WHERE market_days.nav IS NOT excluded.nav
                OR market_days.subscription_open IS NOT excluded.subscription_open
         """, (code, day, opened, nav))
+        updated = self.now()
+        if previous and previous["updated"] and nav is not None and previous["nav"] is not None:
+            if Decimal(nav) == Decimal(previous["nav"]):
+                updated = previous["updated"]
         db.execute("""
             INSERT INTO quote_sources VALUES (?,?,?,?,?,?) ON CONFLICT(fund,day) DO UPDATE SET
             nav_source=excluded.nav_source,status_source=excluded.status_source,
             published=excluded.published,updated=excluded.updated
-        """, (code, day, nav_source, status_source, published, self.now()))
+            WHERE quote_sources.nav_source IS NOT excluded.nav_source
+               OR quote_sources.status_source IS NOT excluded.status_source
+               OR quote_sources.published IS NOT excluded.published
+               OR quote_sources.updated IS NOT excluded.updated
+        """, (code, day, nav_source, status_source, published, updated))
 
     def manual(self, code, day, *, nav):
         if nav in ("", None):
@@ -431,7 +439,7 @@ class Market:
             self.ledger.audit(db, "nav", f"{code}/{quote.day}", dict(old) if old else None,
                               dict(self.metadata(db, code, quote.day)))
 
-    def update_all(self, sources, end=None, *, codes=None, direct_sources=None):
+    def update_all(self, sources, end=None, *, codes=None, direct_sources=None, on_fund_updated=None):
         end = end or today()
         cutoff = (end - timedelta(days=30)).isoformat()
         sources = tuple(sources)
@@ -464,6 +472,9 @@ class Market:
                         WHERE p.fund=? AND e.status IN ('pending','waiting_nav','waiting_confirmation')
                 )
             """, (code, code, code, code, code)).fetchone()
+            changes = self.store.db.total_changes
             errors.extend(self.refresh(code, min(starts[0] or cutoff, cutoff), end.isoformat(), sources,
                                        direct=direct_sources.get(code, ())))
+            if on_fund_updated is not None and self.store.db.total_changes != changes:
+                on_fund_updated()
         return errors
