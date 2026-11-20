@@ -37,19 +37,27 @@ class DashboardDailyProfitTests(unittest.TestCase):
             app.store.save_fund(code, code, holdings=[("A", start, 10, 10, 1)])
             app.market.manual(code, start, nav=1)
             app.market.manual(code, day, nav=nav)
+        app.store.save_fund("000004", "000004", holdings=[("B", start, 20, 20, 1)], edit=True)
+        app.store.save_fund("000005", "000005", holdings=[("B", start, 10, 10, 1)])
 
         with patch("fund_page.iso", return_value=selected_day):
             page = FundPage(app, None, None, None, None)
             self.addCleanup(page.close)
             self.assertTrue(page.profit_date.isEnabled())
+            self.assertTrue(page.profit_date.lineEdit().isReadOnly())
             self.assertEqual(page.profit_date.date(), QDate(2026, 11, 19))
             page.profit_date.setDate(QDate(2026, 11, 20))
             self.assertTrue(page.use_profit_date.isChecked())
-            page.sort_by_column(7)
-            self.assertEqual([page.list.item(row, 7).text() for row in range(4)],
+            self.assertEqual([page.list.horizontalHeaderItem(i).text() for i in range(page.list.columnCount())],
+                             ["代码", "名称", "市值", "成本", "持仓收益", "日收益", "收益率", "收益日期"])
+            page.platform_filter.setCurrentIndex(page.platform_filter.findData("A"))
+            self.assertEqual(page.list.rowCount(), 4)
+            page.sort_by_column(5)
+            self.assertEqual(page.list.item(0, 2).text(), "12.00")
+            self.assertEqual([page.list.item(row, 5).text() for row in range(4)],
                              ["2.00", "0.00", "-2.00", "—"])
-            page.sort_by_column(7)
-            self.assertEqual([page.list.item(row, 7).text() for row in range(4)],
+            page.sort_by_column(5)
+            self.assertEqual([page.list.item(row, 5).text() for row in range(4)],
                              ["-2.00", "0.00", "2.00", "—"])
         qt.processEvents()
 

@@ -3,8 +3,8 @@ from decimal import Decimal
 from pathlib import Path
 from time import monotonic
 
-from PySide6.QtCore import QCollator, QDate, QLocale, Qt
-from PySide6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QLabel, QMessageBox,
+from PySide6.QtCore import QCollator, QDate, QLocale, QSignalBlocker, Qt
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QMessageBox,
                                QStackedWidget, QTabWidget, QVBoxLayout, QWidget)
 
 from correction_form import CorrectionForm
@@ -23,8 +23,9 @@ STATE = {"running": "运行中", "paused": "已暂停", "ended": "已终止"}
 STATUS = {"waiting_nav": "等待申购日净值", "waiting_confirmation": "等待份额确认",
           "failed": "模拟申购受限或未成交", "filled": "模拟已确认"}
 KINDS = {"initial": "初始持仓", "buy": "买入", "sell": "卖出", "cash": "现金分红", "reinvest": "红利再投资"}
-FUND_SORT_COLUMNS = {1: "name", 3: "shares", 4: "cost", 5: "value", 6: "unrealized",
-                     7: "daily_profit", 9: "unrealized_pct"}
+FUND_SORT_COLUMNS = dict(enumerate(
+    ("code", "name", "value", "cost", "unrealized", "daily_profit", "unrealized_pct", "profit_day")
+))
 EXECUTION_HEADERS = ["计划", "版本", "计划日期", "申购日期", "确认日期", "平台",
                      "状态", "金额", "申购日净值", "费", "确认份额", "申购规则来源"]
 
@@ -123,10 +124,12 @@ class FundPage(QStackedWidget):
         self.use_profit_date = QCheckBox("指定收益日期")
         self.profit_date = date_editor((date.fromisoformat(iso()) - timedelta(days=1)).isoformat())
         self.profit_date.setMaximumDate(QDate.fromString(iso(), ISO_DATE))
+        self.profit_date.lineEdit().setReadOnly(True)
         self.use_profit_date.toggled.connect(self.refresh)
         self.profit_date.dateChanged.connect(self.apply_profit_date)
-        self.list = table(["基金代码", "基金名称", "添加日期", "份额", "持仓成本", "市值",
-                           "持仓收益额", "日收益", "收益日期", "持仓收益率"])
+        self.platform_filter = QComboBox()
+        self.platform_filter.currentIndexChanged.connect(self.refresh)
+        self.list = table(["代码", "名称", "市值", "成本", "持仓收益", "日收益", "收益率", "收益日期"])
         self.sort_column, self.sort_descending = None, False
         self.name_collator = QCollator(QLocale("zh_CN"))
         self.name_collator.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
@@ -136,17 +139,18 @@ class FundPage(QStackedWidget):
         for column in FUND_SORT_COLUMNS:
             self.list.horizontalHeaderItem(column).setToolTip("点击排序，再点击切换升降序")
         self.list.cellDoubleClicked.connect(lambda *_: self.open_detail())
-        self.move_up = button("上移", lambda: self.move(-1))
-        self.move_down = button("下移", lambda: self.move(1))
-        self.manual_order = button("恢复手动顺序", self.reset_sort)
-        self.manual_order.setEnabled(False)
+        self.default_order = button("恢复默认顺序", self.reset_sort)
+        self.default_order.setEnabled(False)
+        archive_button = button("归档／启用", self.archive)
+        archive_button.setToolTip("归档会保留历史并暂停运行中的定投。启用后，定投仍需手动恢复。")
+        delete_button = button("删除", self.delete)
+        delete_button.setToolTip("永久移除基金档案。已有持仓、定投、交易或净值历史时，请使用归档。")
         layout.addLayout(toolbar(
             button("新增基金", self.create), button("编辑档案", self.edit),
-            button("基金详情", self.open_detail), self.move_up, self.move_down,
-            button("归档／启用", self.archive), button("删除", self.delete),
-            self.manual_order, self.archived,
+            button("基金详情", self.open_detail), archive_button, delete_button,
+            self.default_order, self.archived,
         ))
-        layout.addLayout(toolbar(self.use_profit_date, self.profit_date))
+        layout.addLayout(toolbar(self.use_profit_date, self.profit_date, QLabel("平台"), self.platform_filter))
         layout.addWidget(self.list)
         self.addWidget(listing)
         self.detail = FundDetail(app, self.changed, on_quote_refresh, lookup_nav)
@@ -162,14 +166,25 @@ class FundPage(QStackedWidget):
     def refresh(self):
         old = selected(self.list)
         funds = self.app.store.funds(self.archived.isChecked())
+        previous_platform = self.platform_filter.currentData()
+        with QSignalBlocker(self.platform_filter):
+            self.platform_filter.clear()
+            self.platform_filter.addItem("全部平台", None)
+            for name, in self.app.store.db.execute("SELECT name FROM platforms ORDER BY name"):
+                self.platform_filter.addItem(name, name)
+            self.platform_filter.setCurrentIndex(max(0, self.platform_filter.findData(previous_platform)))
+        platform = self.platform_filter.currentData()
         day = iso()
         self.profit_date.setMaximumDate(QDate.fromString(day, ISO_DATE))
         selected_day = self.profit_date.date().toString(ISO_DATE) if self.use_profit_date.isChecked() else None
         records = []
         for row in funds:
-            metric = self.app.history.at(day, fund=row["code"])
+            filters = dict(fund=row["code"], platform=platform)
+            metric = self.app.history.at(day, **filters)
+            if platform is not None and not metric.shares:
+                continue
             latest_profit = None
-            for entry in self.app.history.nav_profits(selected_day or day, fund=row["code"]):
+            for entry in self.app.history.nav_profits(selected_day or day, **filters):
                 if selected_day is None or entry.day == selected_day:
                     latest_profit = entry
             records.append((row, metric, latest_profit))
@@ -180,8 +195,15 @@ class FundPage(QStackedWidget):
             field = FUND_SORT_COLUMNS[self.sort_column]
             available, missing = [], []
             for record in records:
-                _, metric, latest = record
-                value = getattr(latest, "profit", None) if field == "daily_profit" else getattr(metric, field)
+                row, metric, latest = record
+                if field == "code":
+                    value = row["code"]
+                elif field == "daily_profit":
+                    value = getattr(latest, "profit", None)
+                elif field == "profit_day":
+                    value = selected_day or getattr(latest, "day", None)
+                else:
+                    value = getattr(metric, field)
                 if value is None:
                     missing.append(record)
                 else:
@@ -189,12 +211,10 @@ class FundPage(QStackedWidget):
             available.sort(key=lambda item: item[0], reverse=self.sort_descending)
             records = [record for _, record in available] + missing
         keys = [row["code"] for row, _, _ in records]
-        populate(self.list, [(row["code"], row["name"], display_time(row["initial_day"] or row["added"]),
-                              fmt_shares(metric.shares),
-                              fmt(metric.cost), fmt(metric.value), fmt(metric.unrealized),
-                              fmt(latest.profit if latest else None),
-                              display_time(selected_day or (latest.day if latest else None)),
-                              fmt(metric.unrealized_pct) + ("%" if metric.unrealized_pct is not None else ""))
+        populate(self.list, [(row["code"], row["name"], fmt(metric.value), fmt(metric.cost),
+                              fmt(metric.unrealized), fmt(latest.profit if latest else None),
+                              fmt(metric.unrealized_pct) + ("%" if metric.unrealized_pct is not None else ""),
+                              display_time(selected_day or (latest.day if latest else None)))
                              for row, metric, latest in records], keys)
         if old in keys:
             self.list.selectRow(keys.index(old))
@@ -203,7 +223,7 @@ class FundPage(QStackedWidget):
 
     def sort_by_column(self, column):
         if column in FUND_SORT_COLUMNS:
-            self.sort_descending = not self.sort_descending if self.sort_column == column else column != 1
+            self.sort_descending = not self.sort_descending if self.sort_column == column else column not in (0, 1)
             self.sort_column = column
             self.refresh()
         self.update_sort_controls()
@@ -220,9 +240,7 @@ class FundPage(QStackedWidget):
         if sorting:
             order = Qt.SortOrder.DescendingOrder if self.sort_descending else Qt.SortOrder.AscendingOrder
             header.setSortIndicator(self.sort_column, order)
-        self.move_up.setEnabled(not sorting)
-        self.move_down.setEnabled(not sorting)
-        self.manual_order.setEnabled(sorting)
+        self.default_order.setEnabled(sorting)
 
     def changed(self):
         self.on_change()
@@ -347,11 +365,6 @@ class FundPage(QStackedWidget):
                 self.on_quote_refresh(code)
                 return
             current += timedelta(days=1)
-
-    def move(self, offset):
-        code = selected(self.list)
-        if code:
-            attempt(self, lambda: self.app.store.move(code, offset), self.changed)
 
     def archive(self):
         code = selected(self.list)
