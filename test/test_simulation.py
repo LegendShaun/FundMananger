@@ -7,6 +7,49 @@ from simulation import Simulation, subscription
 
 
 class SimulationTests(unittest.TestCase):
+    def test_platform_rules_and_daily_total(self):
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        fund, day = "000001", "2026-11-18"
+        store.save_fund(fund, "Fund")
+        plans = Plans(store)
+        simulation = Simulation(store)
+        simulation.record_market_day(fund, day, subscription_open=True, nav="2")
+        plan = plans.save(fund, platform="支付宝", amount="70", confirmation_days=0)
+        self.assertEqual(simulation.check(plan, day, 1), "pending")
+        with store.write() as db:
+            db.executemany("INSERT INTO subscription_rules VALUES (?,?,?,?,?,?,?)", [
+                (fund, day, "支付宝", "limited", "100", "test", 0),
+                (fund, day, "同花顺", "limited", "50", "test", 0),
+            ])
+        self.assertEqual(simulation.check(plan, day, 1), "filled")
+        plans.change_state(plan, "ended")
+        for platform, amount, expected in (
+            ("支付宝", "40", "failed"),
+            ("同花顺", "50", "filled"),
+        ):
+            plan = plans.save(fund, platform=platform, amount=amount, confirmation_days=0)
+            self.assertEqual(simulation.check(plan, day, 1), expected)
+            plans.change_state(plan, "ended")
+
+    def test_other_platform_does_not_advance_confirmation(self):
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        fund, day, following = "000001", "2026-11-18", "2026-11-19"
+        store.save_fund(fund, "Fund")
+        plan = Plans(store).save(fund, platform="支付宝", amount="100", confirmation_days=1)
+        simulation = Simulation(store)
+        simulation.record_market_day(fund, day, nav="2")
+        with store.write() as db:
+            db.executemany("INSERT INTO subscription_rules VALUES (?,?,?,?,?,?,?)", [
+                (fund, day, "支付宝", "open", None, "test", 0),
+                (fund, following, "同花顺", "open", None, "test", 0),
+            ])
+        self.assertEqual(simulation.check(plan, day, 1, through=following), "waiting_confirmation")
+        simulation.record_market_day(fund, following, nav="3")
+        self.assertEqual(simulation.check(plan, day, 1, through=following), "filled")
+        self.assertEqual(store.db.execute("SELECT nav FROM executions").fetchone()[0], "2")
+
     def test_external_fee(self):
         fee, shares = subscription("100.15", "1.5", "1", "2")
         self.assertEqual((fee, shares), (Decimal("0.15"), Decimal("50")))

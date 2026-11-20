@@ -1,6 +1,8 @@
 from datetime import date
 from fund_store import decimal, positive_shares, round_shares
 
+PLATFORM_RULE_REQUIRED = {"支付宝", "支付宝app", "蚂蚁财富", "蚂蚁基金", "同花顺", "同花顺爱基金", "爱基金", "天天基金"}
+
 EXECUTION_SCHEMA = """
     plan INTEGER NOT NULL, day TEXT NOT NULL, version INTEGER NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('pending','waiting_nav','waiting_confirmation','failed','filled')),
@@ -115,7 +117,7 @@ class Simulation:
             db.execute("ALTER TABLE executions ADD COLUMN application_day TEXT")
 
     @staticmethod
-    def confirmation_day(db, fund, day, through, delay):
+    def confirmation_day(db, fund, day, through, delay, platform=""):
         if delay == 0:
             return day
         # An effective announcement sets terms but does not show that a later trading day has elapsed.
@@ -124,10 +126,10 @@ class Simulation:
             WHERE m.fund=? AND m.day>? AND m.day<=?
                 AND (m.nav IS NOT NULL OR (m.subscription_open=1 AND s.status_source IS NOT '手动'))
             UNION
-            SELECT day FROM subscription_rules WHERE fund=? AND day>? AND day<=?
+            SELECT day FROM subscription_rules WHERE fund=? AND day>? AND day<=? AND platform IN ('',?)
                 AND observed_only=0 AND state IN ('open','limited') AND source NOT LIKE '%官网公告'
             ORDER BY day LIMIT 1 OFFSET ?
-        """, (fund, day, through, fund, day, through, delay - 1)).fetchone()
+        """, (fund, day, through, fund, day, through, platform, delay - 1)).fetchone()
         return observed["day"] if observed else None
 
     def record_market_day(self, fund, day, *, subscription_open=None, nav=None):
@@ -145,7 +147,7 @@ class Simulation:
                     nav=COALESCE(excluded.nav,market_days.nav)
             """, (fund, day, subscription_open, str(nav) if nav is not None else None))
 
-    def subscription_open(self, db, terms, day):
+    def subscription_open(self, db, terms, day, execution_day):
         fund, platform = terms["fund"], terms["platform"]
         explicit = terms["subscription_open"]
         rules = {row["platform"]: row for row in db.execute("""
@@ -153,7 +155,10 @@ class Simulation:
         """, (fund, day, platform))}
         history, channel = rules.get(""), rules.get(platform)
         has_direct_source = self.direct_source is not None and self.direct_source(fund, platform) is not None
-        if has_direct_source and channel is None:
+        requires_channel = has_direct_source or platform.strip().casefold() in PLATFORM_RULE_REQUIRED
+        if any(rule is not None and rule["state"] == "closed" for rule in (history, channel)):
+            return False
+        if requires_channel and channel is None:
             return None
         if channel is not None and channel["observed_only"]:
             # A live sales page does not date its status. Require corroborating dated status
@@ -164,10 +169,23 @@ class Simulation:
         rule = channel if channel is not None else history
         if rule is None:
             return explicit
-        if rule["state"] != "limited":
-            return rule["state"] == "open"
-        if rule["daily_limit"] is None or decimal(terms["amount"]) > decimal(rule["daily_limit"]):
-            return None
+        for restriction in (history, channel):
+            if restriction is None or restriction["state"] != "limited":
+                continue
+            if restriction["daily_limit"] is None:
+                if restriction is history and channel is not None:
+                    continue
+                return None
+            accepted = db.execute("""
+                SELECT v.amount FROM executions e JOIN plans p ON p.id=e.plan
+                JOIN plan_versions v ON v.plan=e.plan AND v.version=e.version
+                WHERE p.fund=? AND COALESCE(e.application_day,e.day)=?
+                    AND (?='' OR v.platform=?) AND NOT (e.plan=? AND e.day=?)
+                    AND e.status IN ('waiting_nav','waiting_confirmation','filled')
+            """, (fund, day, restriction["platform"], restriction["platform"], terms["plan"], execution_day))
+            total = sum(decimal(row["amount"]) for row in accepted)
+            if total + decimal(terms["amount"]) > decimal(restriction["daily_limit"]):
+                return False if requires_channel and not restriction["observed_only"] else None
         return True
 
     def check(self, plan, day, version, *, known_closed=False, through=None, scheduled=False):
@@ -203,7 +221,7 @@ class Simulation:
             """, (plan, application_day)).fetchone()
             status = "pending"
             fee = shares = nav = confirmed = None
-            opened = self.subscription_open(db, terms, application_day) if not conflict else None
+            opened = self.subscription_open(db, terms, application_day, day) if not conflict else None
             if not conflict and (opened == 0 or (opened is None and known_closed)):
                 status = "failed"
             elif opened:
@@ -216,7 +234,7 @@ class Simulation:
                         status = "failed"
                     else:
                         confirmed = self.confirmation_day(db, terms["fund"], application_day, through,
-                                                          terms["confirmation_days"])
+                                                          terms["confirmation_days"], terms["platform"])
                         status = "waiting_confirmation" if confirmed is None else "filled"
                         if confirmed is not None:
                             fee, shares = calculated_fee, quantity

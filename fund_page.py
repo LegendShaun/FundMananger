@@ -18,7 +18,7 @@ from ui_common import ISO_DATE, Work, attempt, button, confirmed, display_time, 
 
 STATE = {"running": "运行中", "paused": "已暂停", "ended": "已终止"}
 STATUS = {"waiting_nav": "等待申购日净值", "waiting_confirmation": "等待份额确认",
-          "failed": "未成交（休市或暂停申购）", "filled": "模拟已确认"}
+          "failed": "模拟申购受限或未成交", "filled": "模拟已确认"}
 KINDS = {"initial": "初始持仓", "buy": "买入", "sell": "卖出", "cash": "现金分红", "reinvest": "红利再投资"}
 FUND_SORT_COLUMNS = {1: "name", 5: "value", 6: "unrealized", 7: "daily_profit", 9: "unrealized_pct"}
 EXECUTION_HEADERS = ["计划", "版本", "计划日期", "申购日期", "确认日期", "平台",
