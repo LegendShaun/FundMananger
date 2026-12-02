@@ -76,7 +76,7 @@ class MarketTests(unittest.TestCase):
         with patch("market.today", return_value=date.fromisoformat(day)), patch("market.download", side_effect=response):
             self.assertEqual(market.update_all([Eastmoney()]), [])
         self.assertEqual(sim.check(accepted, day, 1), "filled")
-        self.assertEqual(sim.check(too_large, day, 1), "pending")
+        self.assertEqual(sim.check(too_large, day, 1), "filled")
         self.assertEqual(sim.check(direct, day, 1), "pending")
         self.assertIsNone(store.db.execute(
             "SELECT daily_limit FROM subscription_rules WHERE fund='000003' AND platform=''").fetchone()[0])

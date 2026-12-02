@@ -83,6 +83,9 @@ class Simulation:
             );
         """)
         self.upgrade_executions()
+        with store.write() as db:
+            if "capped_amount" not in {row[1] for row in db.execute("PRAGMA table_info(executions)")}:
+                db.execute("ALTER TABLE executions ADD COLUMN capped_amount TEXT")
 
     def upgrade_executions(self):
         db = self.store.db
@@ -184,9 +187,10 @@ class Simulation:
             dated_state = history["state"] if history else {0: "closed", 1: "open"}.get(explicit)
             if channel["state"] != dated_state:
                 return False if dated_state == "closed" and not has_direct_source else None
+        amount = decimal(terms["amount"])
         rule = channel if channel is not None else history
         if rule is None:
-            return explicit
+            return amount if explicit else explicit
         for restriction in (history, channel):
             if restriction is None or restriction["state"] != "limited":
                 continue
@@ -195,16 +199,15 @@ class Simulation:
                     continue
                 return None
             accepted = db.execute("""
-                SELECT v.amount FROM executions e JOIN plans p ON p.id=e.plan
+                SELECT COALESCE(e.capped_amount,v.amount) amount FROM executions e JOIN plans p ON p.id=e.plan
                 JOIN plan_versions v ON v.plan=e.plan AND v.version=e.version
                 WHERE p.fund=? AND COALESCE(e.application_day,e.day)=?
                     AND (?='' OR v.platform=?) AND NOT (e.plan=? AND e.day=?)
                     AND e.status IN ('waiting_nav','waiting_confirmation','filled')
             """, (fund, day, restriction["platform"], restriction["platform"], terms["plan"], execution_day))
             total = sum(decimal(row["amount"]) for row in accepted)
-            if total + decimal(terms["amount"]) > decimal(restriction["daily_limit"]):
-                return False if requires_channel and not restriction["observed_only"] else None
-        return True
+            amount = min(amount, decimal(restriction["daily_limit"]) - total)
+        return max(amount, 0)
 
     def check(self, plan, day, version, *, known_closed=False, through=None, scheduled=False):
         day = date.fromisoformat(day).isoformat()
@@ -238,16 +241,22 @@ class Simulation:
                 WHERE p.id=? AND c.day=?
             """, (plan, application_day)).fetchone()
             status = "pending"
-            fee = shares = nav = confirmed = None
+            fee = shares = nav = confirmed = capped_amount = None
             opened = self.subscription_open(db, terms, application_day, day) if not conflict else None
             if not conflict and (opened == 0 or (opened is None and known_closed)):
                 status = "failed"
             elif opened:
+                if opened < decimal(terms["amount"]):
+                    capped_amount = str(opened)
                 status = "waiting_nav"
                 if terms["nav"] is not None:
                     nav = terms["nav"]
-                    calculated_fee, quantity = subscription(terms["amount"], terms["rate"], terms["discount"],
-                                                            nav, terms["fixed_fee"])
+                    fixed_fee = terms["fixed_fee"]
+                    if fixed_fee is not None and decimal(fixed_fee) >= opened:
+                        calculated_fee, quantity = None, 0
+                    else:
+                        calculated_fee, quantity = subscription(opened, terms["rate"], terms["discount"],
+                                                                nav, fixed_fee)
                     if not quantity:
                         status = "failed"
                     else:
@@ -257,13 +266,16 @@ class Simulation:
                         if confirmed is not None:
                             fee, shares = calculated_fee, quantity
             db.execute("""
-                INSERT INTO executions(plan,day,version,status,nav,fee,shares,confirmed) VALUES (?,?,?,?,?,?,?,?)
+                INSERT INTO executions(plan,day,version,status,nav,fee,shares,confirmed,capped_amount)
+                VALUES (?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(plan,day) DO UPDATE SET
                     version=excluded.version,status=excluded.status,nav=excluded.nav,
-                    fee=excluded.fee,shares=excluded.shares,confirmed=excluded.confirmed
+                    fee=excluded.fee,shares=excluded.shares,confirmed=excluded.confirmed,
+                    capped_amount=excluded.capped_amount
                 WHERE executions.version IS NOT excluded.version OR executions.status IS NOT excluded.status
                    OR executions.nav IS NOT excluded.nav OR executions.fee IS NOT excluded.fee
                    OR executions.shares IS NOT excluded.shares OR executions.confirmed IS NOT excluded.confirmed
+                   OR executions.capped_amount IS NOT excluded.capped_amount
             """, (plan, day, version, status, nav,
-                  str(fee) if fee is not None else None, str(shares) if shares is not None else None, confirmed))
+                  str(fee) if fee is not None else None, str(shares) if shares is not None else None, confirmed, capped_amount))
             return status

@@ -78,8 +78,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual((cells[6], cells[8], cells[10]), ("限大额（待核实购买平台限额）", "2.0000", "—"))
 
         row, cells = update(PurchaseRule(fund, day, "A", "limited", "9"))
-        self.assertEqual((row["status"], cells[6], cells[8]), ("pending", "待核实（超过平台限额 9.00）", "2.0000"))
+        self.assertEqual((row["status"], cells[6], cells[7], cells[8]),
+                         ("filled", "模拟已确认 · 按限额（原计划 10.00 元）", "9.00", "2.0000"))
 
         row, cells = update(PurchaseRule(fund, day, "A", "limited", "10"))
-        self.assertEqual((row["status"], cells[8], cells[10]), ("filled", "2.0000", "5.00"))
+        self.assertEqual((row["status"], cells[8], cells[10]), ("filled", "2.0000", "4.50"))
+        accounts, _ = app.ledger.replay(fund=fund, through=day)
+        self.assertEqual(accounts[(fund, "A")].cost, 9)
         self.assertEqual(row["plan"], plan)

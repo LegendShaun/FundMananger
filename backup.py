@@ -12,7 +12,7 @@ from ledger import day_string
 from scheduler import today
 
 FORMAT = "FundManager"
-VERSION = 6
+VERSION = 7
 LEGACY_OPTIONAL = {"plan_versions": "fixed_fee", "transactions": "declared"}
 TABLES = (
     "funds", "platforms", "initial_holdings", "plans", "plan_versions", "plan_events",
@@ -41,7 +41,7 @@ def inspect(db):
         ("market_days", ("day",), ("nav",)),
         ("subscription_rules", ("day",), ("daily_limit",)),
         ("transactions", ("day", "confirmed", "record_day", "ex_day"), ("amount", "nav", "shares", "fee", "declared")),
-        ("executions", ("day", "confirmed", "application_day"), ("nav", "fee", "shares")),
+        ("executions", ("day", "confirmed", "application_day"), ("nav", "fee", "shares", "capped_amount")),
         ("execution_overrides", ("day", "execution_day", "confirmed"), ("nav", "fee", "shares", "amount")),
         ("plan_versions", (), ("amount", "rate", "discount", "fixed_fee")),
     ):
@@ -81,6 +81,8 @@ def inspect(db):
 
 def header_for(db, table, version):
     header = columns(db, table)
+    if version < 7 and table == "executions":
+        header.remove("capped_amount")
     if version < 5 and table == "executions":
         header.pop()
     if version < 4 and table == "transactions":
@@ -190,7 +192,7 @@ class Backups:
                 if "manifest" not in workbook:
                     raise ValueError("备份文件格式不兼容")
                 metadata = next(workbook["manifest"].values, ())
-                if metadata not in ((FORMAT, 1), (FORMAT, 2), (FORMAT, 3), (FORMAT, 4), (FORMAT, 5), (FORMAT, VERSION)):
+                if metadata not in {(FORMAT, version) for version in range(1, VERSION + 1)}:
                     raise ValueError("备份文件版本不兼容")
                 version = metadata[1]
                 tables = tuple(backup_tables(version))
@@ -222,7 +224,7 @@ class Backups:
             with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as source:
                 source.execute("PRAGMA trusted_schema=OFF")
                 version = source.execute("PRAGMA user_version").fetchone()[0]
-                if version not in {1, 2, 3, 4, 5, VERSION}:
+                if version not in range(1, VERSION + 1):
                     raise ValueError("数据库备份版本不兼容")
                 table_types = {row[1]: row[2] for row in source.execute("PRAGMA table_list")}
                 with staged.store.write() as db:

@@ -40,11 +40,15 @@ class SimulationTests(unittest.TestCase):
         self.assertEqual(simulation.check(plan, day, 1), "filled")
         plans.change_state(plan, "ended")
         for platform, amount, expected in (
-            ("支付宝", "40", "failed"),
+            ("支付宝", "40", "filled"),
             ("同花顺", "50", "filled"),
         ):
             plan = plans.save(fund, platform=platform, amount=amount, confirmation_days=0)
             self.assertEqual(simulation.check(plan, day, 1), expected)
+            if platform == "支付宝":
+                self.assertEqual(tuple(store.db.execute(
+                    "SELECT capped_amount,shares FROM executions WHERE plan=?", (plan,)).fetchone()),
+                    ("30", "15.00"))
             plans.change_state(plan, "ended")
 
     def test_other_platform_does_not_advance_confirmation(self):

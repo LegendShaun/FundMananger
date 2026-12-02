@@ -9,8 +9,3 @@ def exchange_closed(day):
     return day.weekday() >= 5 or (
         day.year == 2026 and any(start <= month_day <= end for start, end in CLOSURES_2026)
     )
-
-
-def closed_for_fund(db, code, day):
-    row = db.execute("SELECT value FROM app_settings WHERE key=?", (f"sse_calendar:{code}",)).fetchone()
-    return bool(row and row["value"] == "1" and exchange_closed(day))

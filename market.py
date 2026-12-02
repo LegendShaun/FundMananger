@@ -418,7 +418,7 @@ class Market:
             self.save(db, code, quote.day, quote.nav, None, "手动", None, None)
             if quote.nav is not None:
                 fills = db.execute("""
-                    SELECT e.*,v.amount,v.rate,v.discount,v.fixed_fee FROM executions e
+                    SELECT e.*,COALESCE(e.capped_amount,v.amount) amount,v.rate,v.discount,v.fixed_fee FROM executions e
                     JOIN plans p ON p.id=e.plan
                     JOIN plan_versions v ON v.plan=e.plan AND v.version=e.version
                     WHERE p.fund=? AND COALESCE(e.application_day,e.day)=? AND e.status='filled'

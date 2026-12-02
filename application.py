@@ -7,7 +7,7 @@ from tempfile import NamedTemporaryFile
 
 from dca import Plans
 from direct_sources import direct_source
-from exchange_calendar import closed_for_fund
+from exchange_calendar import exchange_closed
 from fund_store import Store
 from history import History
 from ledger import Ledger
@@ -68,7 +68,7 @@ class Application:
         self.scheduler = Scheduler(self.simulation, self.is_closed)
 
     def is_closed(self, code, day):
-        return closed_for_fund(self.store.db, code, day)
+        return exchange_closed(day)
 
     def settings(self):
         return dict(self.store.db.execute("SELECT key,value FROM app_settings"))

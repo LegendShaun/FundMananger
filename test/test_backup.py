@@ -38,6 +38,7 @@ class BackupTests(unittest.TestCase):
             with closing(sqlite3.connect(path)) as source, source:
                 source.execute("ALTER TABLE transactions DROP COLUMN shares_rounded")
                 source.execute("ALTER TABLE executions DROP COLUMN application_day")
+                source.execute("ALTER TABLE executions DROP COLUMN capped_amount")
                 source.execute("DROP TABLE subscription_rules")
                 source.execute("PRAGMA user_version = 3")
                 source.execute("""

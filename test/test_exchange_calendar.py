@@ -5,7 +5,7 @@ from application import Application
 
 
 class ExchangeCalendarTests(unittest.TestCase):
-    def test_opt_in_calendar_uses_closures_but_does_not_assume_open(self):
+    def test_scheduler_skips_closures_but_does_not_assume_open(self):
         app = Application(":memory:")
         self.addCleanup(app.close)
         app.store.save_fund("000001", "Fund")
@@ -15,9 +15,10 @@ class ExchangeCalendarTests(unittest.TestCase):
             db.execute("UPDATE plans SET created=?", (effective,))
             db.execute("UPDATE plan_versions SET effective=?", (effective,))
             db.execute("UPDATE plan_events SET effective=?", (effective,))
-        self.assertEqual(app.scheduler.run(date(2026, 10, 1))[(plan, date(2026, 10, 1))], "pending")
-        app.set_settings({"sse_calendar:000001": "1"})
+        self.assertEqual(app.scheduler.run(date(2026, 10, 1)), {})
         states = app.scheduler.run(date(2026, 10, 10))
-        self.assertEqual(states[(plan, date(2026, 10, 1))], "failed")
+        self.assertNotIn((plan, date(2026, 10, 1)), states)
         self.assertEqual(states[(plan, date(2026, 10, 8))], "pending")
-        self.assertEqual(states[(plan, date(2026, 10, 10))], "failed")
+        self.assertNotIn((plan, date(2026, 10, 10)), states)
+        self.assertEqual([row[0] for row in app.store.db.execute("SELECT day FROM executions ORDER BY day")],
+                         ["2026-10-08", "2026-10-09"])

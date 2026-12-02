@@ -52,11 +52,12 @@ def execution_status(row):
 
 
 def execution_rows(db, fund=None):
-    return db.execute("""
+    rows = db.execute("""
         SELECT p.fund, f.name fund_name, e.*, o.plan overridden, o.failed,
             COALESCE(o.day,e.application_day,e.day) actual_day,
             COALESCE(o.confirmed,o.day,e.confirmed,e.application_day,e.day) actual_confirmation,
-            COALESCE(o.amount,v.amount) amount, COALESCE(o.platform,v.platform) platform,
+            COALESCE(o.amount,e.capped_amount,v.amount) amount, v.amount planned_amount,
+            COALESCE(o.platform,v.platform) platform,
             COALESCE(o.nav,e.nav) actual_nav, COALESCE(o.shares,e.shares) actual_shares,
             COALESCE(o.fee,e.fee) actual_fee, m.nav market_nav, x.day IS NOT NULL AS conflict,
             h.state history_state, r.state channel_state,
@@ -80,6 +81,8 @@ def execution_rows(db, fund=None):
             AND r.platform=COALESCE(o.platform,v.platform)
         WHERE (? IS NULL OR p.fund=?) ORDER BY e.day DESC,e.plan DESC
     """, (fund, fund)).fetchall()
+    return [row for row in rows if row["status"] == "filled" or row["overridden"] is not None
+            or not exchange_closed(date.fromisoformat(row["actual_day"]))]
 
 
 def execution_cells(row):
@@ -91,11 +94,14 @@ def execution_cells(row):
     rule_source = row["channel_source"]
     if rule_source is None and direct_source(row["fund"], row["platform"]) is None:
         rule_source = row["history_source"] or row["status_source"]
+    status = execution_status(row)
+    if row["capped_amount"] is not None and row["overridden"] is None:
+        status += f" · 按限额（原计划 {fmt(row['planned_amount'])} 元）"
     return (
         row["plan"], row["version"], display_time(row["day"]),
         display_time(row["actual_day"]) if purchased else None,
         display_time(row["actual_confirmation"]) if completed else None,
-        row["platform"], execution_status(row), fmt(row["amount"]),
+        row["platform"], status, fmt(row["amount"]),
         fmt(nav, 4), fmt(row["actual_fee"]), fmt_shares(row["actual_shares"]), rule_source,
     )
 
@@ -419,8 +425,7 @@ class FundDetail(QWidget):
                                 "分红金额", "到账／再投资", "净值", "新增份额"])
         self.tab("分红明细", self.dividends)
         self.quotes = table(["日期", "单位净值", "申购状态", "公开平台状态及限额", "净值来源", "状态来源", "公布时间", "最后更新", "状态"])
-        self.tab("历史净值", self.quotes, button("修正净值", self.quote),
-                 button("交易日规则", self.calendar))
+        self.tab("历史净值", self.quotes, button("修正净值", self.quote))
 
     def tab(self, label, grid, *actions):
         widget = QWidget()
@@ -460,9 +465,10 @@ class FundDetail(QWidget):
         upcoming = []
         if active and not fund["archived"]:
             start = today() + timedelta(days=1)
-            upcoming = [display_time(day.isoformat()) + ("（休市）" if self.app.is_closed(self.code, day) else "")
+            upcoming = [display_time(day.isoformat())
                         for day, _ in self.app.scheduler.dates(
-                            active["plan"], start, start + timedelta(days=100))][:5]
+                            active["plan"], start, start + timedelta(days=100))
+                        if not self.app.is_closed(self.code, day)][:5]
         self.preview.setText("未来计划日期 " + ("、".join(upcoming) if upcoming else "—"))
         records = execution_rows(self.db, self.code)
         day = iso()
@@ -654,17 +660,6 @@ class FundDetail(QWidget):
                              f'到账 {fmt(part["proceeds"])} · 收益 {fmt(part["realized"])}'
                              for part in self.sales[sale])
             QMessageBox.information(self, "FIFO 赎回批次", text)
-
-    def calendar(self):
-        key = f"sse_calendar:{self.code}"
-        choices = {"按基金数据源或手工状态": "0", "按上交所休市规则补足休市日期": "1"}
-        if self.app.settings().get(key) == "1":
-            choices = dict(reversed(list(choices.items())))
-        entry = fields(self, "交易日规则", [
-            ("calendar", "仅为明确遵循上交所日历的基金启用", choices),
-        ])
-        if entry:
-            attempt(self, lambda: self.app.set_settings({key: entry["calendar"]}), self.changed)
 
     def quote(self):
         day = selected(self.quotes) or iso()

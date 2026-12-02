@@ -182,7 +182,7 @@ class Ledger:
             raise ValueError("请检查模拟成交修正输入")
         with self.store.write() as db:
             original = db.execute("""
-                SELECT e.*, p.fund, v.platform, v.amount FROM executions e
+                SELECT e.*, p.fund, v.platform, COALESCE(e.capped_amount,v.amount) amount FROM executions e
                 JOIN plans p ON p.id=e.plan JOIN plan_versions v ON v.plan=e.plan AND v.version=e.version
                 WHERE e.plan=? AND e.day=? AND e.status='filled'
             """, (plan, execution_day)).fetchone()
@@ -208,7 +208,7 @@ class Ledger:
         day = day_string(day)
         with self.store.write() as db:
             rows = db.execute("""
-                SELECT e.*,p.fund,v.amount,v.rate,v.discount,v.fixed_fee,m.nav new_nav,x.day conflict,
+                SELECT e.*,p.fund,COALESCE(e.capped_amount,v.amount) amount,v.rate,v.discount,v.fixed_fee,m.nav new_nav,x.day conflict,
                        o.day override_day,o.failed override_failed,o.confirmed override_confirmation,
                        o.amount override_amount,o.fee override_fee
                 FROM executions e JOIN plans p ON p.id=e.plan
@@ -257,7 +257,7 @@ class Ledger:
             db.execute("UPDATE executions SET application_day=? WHERE plan=? AND day=?", (day, *key))
         else:
             db.execute("""
-                UPDATE executions SET application_day=?,status='pending',nav=NULL,fee=NULL,shares=NULL,confirmed=NULL
+                UPDATE executions SET application_day=?,status='pending',nav=NULL,fee=NULL,shares=NULL,confirmed=NULL,capped_amount=NULL
                 WHERE plan=? AND day=?
             """, (day, *key))
         self.audit(db, "simulation_application_day", f"{key[0]}/{key[1]}", {"day": old_day}, {"day": day})
@@ -270,7 +270,7 @@ class Ledger:
                 FROM initial_holdings
                 UNION ALL
                 SELECT p.fund,COALESCE(o.platform,v.platform),'buy',COALESCE(o.day,e.application_day,e.day),
-                       COALESCE(o.confirmed,o.day,e.confirmed,e.application_day,e.day),COALESCE(o.amount,v.amount),COALESCE(o.nav,e.nav),
+                       COALESCE(o.confirmed,o.day,e.confirmed,e.application_day,e.day),COALESCE(o.amount,e.capped_amount,v.amount),COALESCE(o.nav,e.nav),
                        COALESCE(o.shares,e.shares),COALESCE(o.fee,e.fee),NULL,e.plan,
                        'simulation/'||e.plan||'/'||e.day,1
                 FROM executions e JOIN plans p ON p.id=e.plan

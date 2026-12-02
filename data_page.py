@@ -6,20 +6,53 @@ from PySide6.QtWidgets import QFileDialog, QLabel, QTabWidget, QVBoxLayout, QWid
 from application import backup_directory
 from backup import Backups
 from fund_page import toolbar
-from ui_common import attempt, button, confirmed, display_time, fields, iso, populate, table
+from ui_common import attempt, button, confirmed, display_time, fields, fmt, iso, populate, table
 
 
-def display_correction(payload):
+CORRECTION_TYPES = {
+    "initial_holding": ("初始持仓", ("day", "shares", "cost")),
+    "simulation": ("模拟定投成交", ("failed", "platform", "day", "confirmed", "amount", "nav", "shares", "fee")),
+    "simulation_application_day": ("模拟定投申购日期", ("day",)),
+    "simulation_nav": ("净值修正影响的定投", ("nav", "shares", "fee")),
+    "nav": ("单位净值", ("nav", "nav_source")),
+}
+CORRECTION_FIELDS = {
+    "day": "日期", "confirmed": "确认日期", "platform": "平台", "failed": "成交结果",
+    "shares": "份额", "cost": "成本", "amount": "金额", "nav": "单位净值", "fee": "费用", "nav_source": "来源",
+}
+
+
+def correction_data(payload):
     try:
         data = json.loads(payload)
     except (TypeError, ValueError):
-        return payload
-    if not isinstance(data, dict):
-        return payload
-    for key in ("day", "execution_day", "confirmed", "published", "updated"):
-        if isinstance(data.get(key), str):
-            data[key] = display_time(data[key])
-    return json.dumps(data, ensure_ascii=False)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def correction_changes(subject, previous, replacement):
+    before, after = map(correction_data, (previous, replacement))
+    label, keys = CORRECTION_TYPES.get(subject, ("其他修正", tuple(after)))
+    if subject == "simulation" and "status" in before:
+        before["day"] = before.get("application_day") or before.get("day")
+        before["failed"] = before["status"] != "filled"
+    lines_before, lines_after = [], []
+    for key in keys:
+        if key not in after:
+            continue
+        old, new = before.get(key), after[key]
+        if key in {"day", "confirmed"}:
+            old, new = display_time(old), display_time(new)
+        elif key == "failed":
+            old, new = ("未成交" if value else "已成交" for value in (old, new))
+        elif key in {"shares", "cost", "amount", "nav", "fee"}:
+            old, new = (fmt(value, 4 if key == "nav" else 2) for value in (old, new))
+        if old == new:
+            continue
+        field = CORRECTION_FIELDS.get(key, key)
+        lines_before.append(f"{field}　{old if old is not None else '—'}")
+        lines_after.append(f"{field}　{new if new is not None else '—'}")
+    return label, "\n".join(lines_before) or "—", "\n".join(lines_after) or "—"
 
 
 class DataPage(QWidget):
@@ -55,9 +88,19 @@ class DataPage(QWidget):
         corrections = db.execute("""
             SELECT changed,subject,target,previous,replacement FROM corrections ORDER BY id DESC
         """).fetchall()
-        populate(self.corrections, [(display_time(changed), subject, target,
-                                    display_correction(previous), display_correction(replacement))
-                                   for changed, subject, target, previous, replacement in corrections])
+        funds = dict(db.execute("SELECT code,name FROM funds"))
+        plans = {str(plan): fund for plan, fund in db.execute("SELECT id,fund FROM plans")}
+        rows = []
+        for changed, subject, target, previous, replacement in corrections:
+            label, before, after = correction_changes(subject, previous, replacement)
+            key, _, detail = target.partition("/")
+            code = plans.get(key, key) if subject.startswith("simulation") else key
+            record = f"{code} {funds.get(code, '')}".strip()
+            if detail:
+                record += "\n" + (display_time(detail) if subject != "initial_holding" else detail)
+            rows.append((display_time(changed), label, record, before, after))
+        populate(self.corrections, rows)
+        self.corrections.resizeRowsToContents()
         conflicts = db.execute("""
             SELECT fund,day,detected,detail FROM quote_conflicts ORDER BY day DESC,fund
         """).fetchall()
